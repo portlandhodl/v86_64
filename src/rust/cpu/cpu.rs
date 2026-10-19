@@ -4523,35 +4523,27 @@ pub unsafe fn update_efer_lma() {
 #[inline(always)]
 pub unsafe fn get_cr3() -> u64 { *cr.offset(3) as u32 as u64 | (*cr3_high as u64) << 32 }
 
-pub unsafe fn set_cr3(mut cr3: u64) {
+pub unsafe fn set_cr3(cr3: u64) {
     if cfg!(debug_assertions) && cr3 > 0x1000000 {
         let pml4e0 = memory::read64s(cr3 & PAE_ENTRY_ADDRESS) as u64;
         let pml4e2 = memory::read64s((cr3 & PAE_ENTRY_ADDRESS) + 16) as u64;
         dbg_log!("cr3 <- {:x} pml4[0]={:x} pml4[2]={:x}", cr3, pml4e0, pml4e2);
     }
-    if *cr.offset(4) & CR4_PAE != 0 {
-        cr3 &= !0b1111;
-        if *efer & EFER_LME == 0 {
-            // 32-bit PAE: CR3 points to the PDPT and the PDPTEs are cached in
-            // the CPU. In long mode (LME set) CR3 points to the PML4 instead
-            // and there is no PDPTE cache.
-            cr3 &= 0xFFFF_FFFF;
-            load_pdpte(cr3);
-        }
-    }
-    else {
-        cr3 &= !0b111111100111 & 0xFFFF_FFFF;
-        dbg_assert!(cr3 & 0xFFF == 0, "TODO");
-    }
     *cr.offset(3) = cr3 as i32;
     *cr3_high = (cr3 >> 32) as u32;
+    if *cr.offset(4) & CR4_PAE != 0 && *cr.offset(0) & CR0_PG != 0 && *efer & EFER_LME == 0 {
+        // 32-bit PAE: CR3 points to the PDPT and the PDPTEs are cached in
+        // the CPU. In long mode (LME set) CR3 points to the PML4 instead
+        // and there is no PDPTE cache.
+        load_pdpte(cr3);
+    }
     clear_tlb();
 }
 
 pub unsafe fn load_pdpte(cr3: u64) {
-    dbg_assert!(cr3 & 0b1111 == 0);
+    let pdpt_addr = cr3 & 0xFFFF_FFE0;
     for i in 0..4 {
-        let mut pdpt_entry = memory::read64s(cr3 + 8 * i as u64) as u64;
+        let mut pdpt_entry = memory::read64s(pdpt_addr + 8 * i as u64) as u64;
         pdpt_entry &= !0b1110_0000_0000;
         // bits 3-4 (PWT/PCD) are cache attributes we don't model
         pdpt_entry &= !0b1_1000u64;
