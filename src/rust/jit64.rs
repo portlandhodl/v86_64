@@ -1609,6 +1609,55 @@ fn gen_condition_inline(ctx: &mut JitContext, cc: u8) -> bool {
         },
         _ => {},
     }
+    // 8/16-bit add/sub/logic (cmp byte [mem], test al, ...): the zero and sign flags, and the
+    // carry of sub/cmp, come from the low bits of last_op1/last_result
+    match ctx.flags64 {
+        Flags64::Sub(b) | Flags64::Add(b) | Flags64::Logic(b) if b < 32 => {
+            let mask = if b == 8 { 0xFF } else { 0xFFFF };
+            let is_sub = matches!(ctx.flags64, Flags64::Sub(_));
+            let is_logic = matches!(ctx.flags64, Flags64::Logic(_));
+            match cc {
+                // z (and be after logic ops, where cf = 0)
+                4 | 6 if cc == 4 || is_logic => {
+                    gen_get_last_result(ctx, b);
+                    ctx.builder.const_i32(mask);
+                    ctx.builder.and_i32();
+                    ctx.builder.eqz_i32();
+                },
+                // s
+                8 => {
+                    gen_get_last_result(ctx, b);
+                    ctx.builder.const_i32((mask + 1) >> 1);
+                    ctx.builder.and_i32();
+                    ctx.builder.const_i32(0);
+                    ctx.builder.ne_i32();
+                },
+                // b / be after sub/cmp: op1 <u op2 / op1 <=u op2, with op2 = op1 - result
+                2 | 6 if is_sub => {
+                    gen_get_last_op1(ctx, b);
+                    ctx.builder.const_i32(mask);
+                    ctx.builder.and_i32();
+                    gen_get_last_op1(ctx, b);
+                    gen_get_last_result(ctx, b);
+                    ctx.builder.sub_i32();
+                    ctx.builder.const_i32(mask);
+                    ctx.builder.and_i32();
+                    if cc == 2 {
+                        ctx.builder.ltu_i32();
+                    }
+                    else {
+                        ctx.builder.leu_i32();
+                    }
+                },
+                // b after logic ops: cf = 0
+                2 if is_logic => ctx.builder.const_i32(0),
+                _ => return false,
+            }
+            return true;
+        },
+        _ => {},
+    }
+
     let (bits, is_logic, is_add) = match ctx.flags64 {
         Flags64::Sub(b) if b >= 32 => (b, false, false),
         Flags64::Add(b) if b >= 32 => (b, false, true),
