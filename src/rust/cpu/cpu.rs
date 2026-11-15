@@ -4587,6 +4587,8 @@ pub unsafe fn cycle_internal() {
     }
     if irq_check_pending {
         irq_check_pending = false;
+        // the deferred check is done: let compiled code chain again for the rest of the slice
+        jit_chain_instruction_limit = jit_chain_slice_limit;
         handle_irqs();
         if *in_hlt {
             return;
@@ -5083,11 +5085,15 @@ pub unsafe fn main_loop() -> f64 {
 /// Compiled 64-bit code may continue directly with the next module (instead of returning to
 /// cycle_internal) while the instruction counter is below this value
 pub static mut jit_chain_instruction_limit: u32 = 0;
+/// The end of the current do_many_cycles_native slice: jit_chain_instruction_limit is reset to
+/// this after a deferred interrupt check, so stop_jit_chaining only breaks the current chain
+pub static mut jit_chain_slice_limit: u32 = 0;
 
 pub unsafe fn do_many_cycles_native() {
     profiler::stat_increment(stat::DO_MANY_CYCLES);
     let initial_instruction_counter = *instruction_counter;
     jit_chain_instruction_limit = initial_instruction_counter.wrapping_add(LOOP_COUNTER as u32);
+    jit_chain_slice_limit = jit_chain_instruction_limit;
     in_cpu_execution = true;
     while (*instruction_counter).wrapping_sub(initial_instruction_counter) < LOOP_COUNTER as u32
         && !*in_hlt
