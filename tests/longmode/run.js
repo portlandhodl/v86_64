@@ -183,6 +183,8 @@ const expected = [
     0x111111112222DDDDn, // 148: xchg r8w, ax (66 41 90): rax
     0xBBBBBBBBCCCC3333n, // 149: xchg r8w, ax (66 41 90): r8
     0x1111111122223333n, // 150: 66 90 is a nop
+    0n,                  // 151: compatibility-mode rep movsb restarts never fetched above 4 GiB
+    0x48180n,            // 152: the compatibility-mode copy ran in full
 ];
 
 const emulator = new V86({
