@@ -86,7 +86,7 @@ zero_gdt:
 
     ; far jump into 64-bit code segment (32-bit operand in 16-bit segment)
 [bits 16]
-    o32 jmp 0x08:longmode
+    jmp dword 0x08:longmode
 
 [bits 64]
 longmode:
