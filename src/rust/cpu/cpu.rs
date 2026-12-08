@@ -952,7 +952,8 @@ pub unsafe fn iret64() {
 
     update_cs_size(cs_descriptor.is_32(), cs_descriptor.is_64());
 
-    *instruction_pointer = new_rip;
+    // a return to compatibility mode only uses the low 32 bits of the popped rip
+    *instruction_pointer = if *is_64 { new_rip } else { new_rip & 0xFFFF_FFFF };
 
     update_state_flags();
 
@@ -4360,6 +4361,17 @@ pub unsafe fn update_cs_size(new_size: bool, new_is_64: bool) {
         "64-bit code segment with D bit set"
     );
     if *is_32 != new_size || *is_64 != new_is_64 {
+        if *is_64 && !new_is_64 {
+            // Leaving 64-bit mode (to compatibility or legacy mode). The 16/32-bit
+            // code paths only maintain the low 32 bits of previous_ip (the 32-bit
+            // jit stores the low half, see codegen::gen_set_previous_eip_offset_from_eip_with_low_bits),
+            // while 64-bit code writes all 64 bits. A stale kernel-half upper
+            // word would otherwise be copied into the instruction pointer by
+            // the paths that restart the current instruction (exceptions, rep
+            // string instructions that exceed their per-call budget), sending a
+            // 32-bit user process to a non-existent kernel address.
+            *previous_ip &= 0xFFFF_FFFF;
+        }
         *is_32 = new_size;
         *is_64 = new_is_64;
     }

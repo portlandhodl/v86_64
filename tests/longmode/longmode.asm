@@ -86,7 +86,7 @@ zero_gdt:
 
     ; far jump into 64-bit code segment (32-bit operand in 16-bit segment)
 [bits 16]
-    o32 jmp 0x08:longmode
+    jmp dword 0x08:longmode
 
 [bits 64]
 longmode:
@@ -1488,6 +1488,10 @@ t127_loop:
     dec r10d
     jnz t127_loop
 
+    ; ======== test 151/152: compatibility-mode code entered from the jit cache after 64-bit
+    ; code above 4 GiB (out of line: it needs pages of its own) ========
+    jmp t151_far
+t151_back:
 
     ; set DF before the syscall: r11 must carry it, rflags must lose it
     pushfq
@@ -1596,6 +1600,8 @@ pf_handler:
     mov edx, 0x40200000
     cmp r8, rdx
     je t142_demand
+    shr r8, 32
+    jnz t151_high_fault          ; test 151: a fetch above 4 GiB from compatibility mode
     ; NX page: store the I/D bit of the error code and resume at a fixed label
     mov r8, [rsp]                ; error code
     shr r8, 4
@@ -1722,6 +1728,97 @@ t142_demand:
     mov dword [abs 0x500C], 0
     add rsp, 8
     iretq                            ; re-executes the faulting pop
+
+    ; test 151/152: 64-bit code running above 4 GiB (through an alias of the trampoline's page
+    ; at 0x1000F4000) returns to compatibility mode (cs 0x18, D=1) with iretq, where a rep
+    ; movsb crosses page boundaries. The string instruction restarts itself page by page by
+    ; reloading rip from previous_ip, whose upper half only 64-bit code ever writes: once the
+    ; compatibility-mode block is entered from the jit cache (second round, JIT_THRESHOLD=1),
+    ; a stale upper half would send rip to 0x1000F30xx. That page has no alias, so the #PF
+    ; handler counts the fault and resumes at the low 32 bits. Expected: no fault at all.
+t151_far:
+    ; a 32-bit code segment (0x18) for compatibility mode; the GDT grows to 4 entries
+    mov dword [abs 0x818], 0x0000FFFF           ; limit
+    mov dword [abs 0x81C], 0x00CF9A00           ; P|S|E|RW, G=1 L=0 D=1
+    lgdt [rel t151_gdt_ptr]
+    ; PDPT[4] -> PD @0x8000, PD[0] -> PT @0x9000, PT[0xF4] -> phys 0xF4000: only the
+    ; trampoline's page is mapped above 4 GiB
+    mov rdi, 0x8000
+    xor eax, eax
+    mov ecx, 0x2000 / 8
+    rep stosq
+    mov dword [abs 0x2000 + 4*8], 0x8007        ; P|RW|US
+    mov dword [abs 0x8000], 0x9007              ; P|RW|US
+    mov dword [abs 0x9000 + 0xF4*8], 0xF4007    ; P|RW|US, 4 KiB
+    ; source: 0x300 qwords 0x300, 0x2FF, ..., 1 at 0x96000; destination 0x98800 cleared
+    mov rdi, 0x96000
+    mov ecx, 0x300
+t151_fill:
+    mov [rdi], rcx
+    add rdi, 8
+    dec ecx
+    jnz t151_fill
+    mov rdi, 0x98800
+    mov ecx, 0x300
+    xor eax, eax
+    rep stosq
+    mov qword [rel t151_faults], 0
+    mov r10d, 3                      ; round 1 compiles the compatibility-mode page, 2 and 3 run it from the cache
+t151_loop:
+    mov rax, 0x100000000 + t151_tramp
+    jmp rax                          ; the trampoline iretqs into t151_compat
+t151_back64:                         ; t151_compat far-jumps back here (cs 0x08)
+    dec r10d
+    jnz t151_loop
+    mov rax, [rel t151_faults]
+    mov [r15 + 151*8], rax           ; 0: rip never left the low 4 GiB
+    xor eax, eax
+    mov rsi, 0x98800
+    mov ecx, 0x300
+t151_sum:
+    add rax, [rsi]
+    add rsi, 8
+    dec ecx
+    jnz t151_sum
+    mov [r15 + 152*8], rax           ; 0x48180: 0x300 * 0x301 / 2 (the copy ran in full)
+    jmp t151_back
+
+    ; #PF handler part of test 151: count the fetch above 4 GiB and resume at its low half
+t151_high_fault:
+    inc qword [rel t151_faults]
+    mov r8, [rsp + 8]                ; rip
+    mov r8d, r8d
+    mov [rsp + 8], r8
+    add rsp, 8                       ; pop the error code
+    iretq
+
+t151_faults: dq 0
+t151_gdt_ptr:
+    dw 0x1F                          ; 4 entries - 1
+    dq 0x800
+
+    ; compatibility-mode page (phys 0xF3000, no alias above 4 GiB)
+    times 0x3000 - ($ - $$) db 0xCC
+[bits 32]
+t151_compat:
+    mov esi, 0x96000
+    mov edi, 0x98800
+    mov ecx, 0x1800                  ; crosses 0x97000, 0x99000: restarted page by page
+    cld
+    rep movsb
+    jmp dword 0x08:t151_back64       ; back to 64-bit code
+
+    ; trampoline page (phys 0xF4000), executed through its alias at 0x1000F4000
+    times 0x4000 - ($ - $$) db 0xCC
+[bits 64]
+t151_tramp:
+    mov rax, rsp
+    push 0x10                        ; ss
+    push rax                         ; rsp
+    pushfq                           ; rflags
+    push 0x18                        ; cs: 32-bit code segment
+    push t151_compat                 ; rip
+    iretq                            ; to compatibility mode; previous_ip = 0x1000F4xxx
 
 [bits 16]
     ; reset vector at file offset 0xFFF0
