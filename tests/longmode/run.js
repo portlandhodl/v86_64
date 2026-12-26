@@ -185,6 +185,13 @@ const expected = [
     0x1111111122223333n, // 150: 66 90 is a nop
     0n,                  // 151: compatibility-mode rep movsb restarts never fetched above 4 GiB
     0x48180n,            // 152: the compatibility-mode copy ran in full
+    0x1122334455667788n, // 153: movups xmm, xmm (store form)
+    0n,                  // 154: palignr by more than 16
+    0xFFF8000000000000n, // 155: sse default NaN
+    0x7FF8000000001234n, // 156: a NaN destination is returned
+    0xFFF8000000005678n, // 157: ... also if the source is one
+    0x45014000n,         // 158: ucomisd flags
+    0x8000000080000004n, // 159: cvttsd2si
 ];
 
 const emulator = new V86({

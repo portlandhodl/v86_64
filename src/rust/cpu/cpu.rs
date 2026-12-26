@@ -5727,6 +5727,12 @@ unsafe fn jit64_lookup(
 }
 
 #[no_mangle]
+pub unsafe fn jit64_lookup_read128(addr: u64, eip: i32) -> i32 {
+    jit64_lookup(addr, 128, false, || {
+        safe_read_slow_jit_impl(addr, 128, false, eip)
+    })
+}
+#[no_mangle]
 pub unsafe fn jit64_lookup_read8(addr: u64, eip: i32) -> i32 {
     jit64_lookup(addr, 8, false, || safe_read8_slow_jit64(addr, eip))
 }

@@ -1488,6 +1488,65 @@ t127_loop:
     dec r10d
     jnz t127_loop
 
+    ; ======== test 153: movups xmm1, xmm0 in the store form (0F 11 /r, register operand) ========
+    mov rax, 0x1122334455667788
+    movq xmm0, rax
+    pxor xmm1, xmm1
+    db 0x0F, 0x11, 0xC1
+    movq [r15 + 153*8], xmm1
+
+    ; ======== test 154: palignr by more than 16 shifts in zeros ========
+    movq xmm1, rax
+    punpcklqdq xmm1, xmm1
+    palignr xmm1, xmm0, 24           ; low half: the high half of xmm1, high half: 0
+    movhlps xmm2, xmm1
+    movq [r15 + 154*8], xmm2
+
+    ; ======== test 155-157: which NaN sse arithmetic returns ========
+    xorpd xmm0, xmm0
+    divsd xmm0, xmm0                 ; invalid: the default NaN (negative)
+    movsd [r15 + 155*8], xmm0
+    mov rax, 0x7FF0000000001234      ; signaling NaN as the destination, quiet as the source
+    movq xmm0, rax
+    mov rax, 0xFFF8000000005678
+    movq xmm1, rax
+    addsd xmm0, xmm1                 ; the destination, quieted
+    movsd [r15 + 156*8], xmm0
+    movsd xmm2, xmm1
+    mulsd xmm2, [r15 + 156*8]
+    movsd [r15 + 157*8], xmm2
+
+    ; ======== test 158: ucomisd flags (unordered, less, equal, greater) ========
+    xor ebx, ebx
+    mov eax, 1
+    cvtsi2sd xmm3, eax
+    mov eax, 2
+    cvtsi2sd xmm4, eax
+%macro t158_flags 2
+    ucomisd %1, %2
+    pushfq
+    pop rax
+    and eax, 0x45                    ; zf, pf, cf
+    shl rbx, 8
+    or rbx, rax
+%endmacro
+    t158_flags xmm3, xmm1
+    t158_flags xmm3, xmm4
+    t158_flags xmm3, xmm3
+    t158_flags xmm4, xmm3
+    mov [r15 + 158*8], rbx
+
+    ; ======== test 159: cvttsd2si, in range and not (the integer indefinite value) ========
+    mov rax, 0xC1E0000000000000      ; -2^31
+    movq xmm5, rax
+    cvttsd2si ebx, xmm5
+    cvttsd2si rcx, xmm1              ; NaN
+    xor rbx, rcx
+    mulsd xmm4, xmm4
+    cvttsd2si rcx, xmm4              ; 4
+    add rbx, rcx
+    mov [r15 + 159*8], rbx
+
     ; ======== test 151/152: compatibility-mode code entered from the jit cache after 64-bit
     ; code above 4 GiB (out of line: it needs pages of its own) ========
     jmp t151_far
@@ -1664,12 +1723,12 @@ gdt_ptr:
 
 [bits 64]
     ; test 87: t87_a is at the end of one page, t87_b at the start of the next
-    times 0x1F00 - ($ - $$) db 0xCC
+    times 0x2F00 - ($ - $$) db 0xCC
 t87_a:
     add r13, rcx
     imul r13, r13, 3
     jmp t87_b
-    times 0x2000 - ($ - $$) db 0xCC
+    times 0x3000 - ($ - $$) db 0xCC
 t87_b:
     xor r13, 0x55
     dec ecx
@@ -1677,7 +1736,7 @@ t87_b:
     jmp t87_done
 
     ; test 108: single-stepped code on another page than its loop
-    times 0x2100 - ($ - $$) db 0xCC
+    times 0x3100 - ($ - $$) db 0xCC
 t108_far:
     add r9, 1
     add r9, 2
@@ -1730,18 +1789,18 @@ t142_demand:
     iretq                            ; re-executes the faulting pop
 
     ; test 151/152: 64-bit code running above 4 GiB (through an alias of the trampoline's page
-    ; at 0x1000F4000) returns to compatibility mode (cs 0x18, D=1) with iretq, where a rep
+    ; at 0x1000F5000) returns to compatibility mode (cs 0x18, D=1) with iretq, where a rep
     ; movsb crosses page boundaries. The string instruction restarts itself page by page by
     ; reloading rip from previous_ip, whose upper half only 64-bit code ever writes: once the
     ; compatibility-mode block is entered from the jit cache (second round, JIT_THRESHOLD=1),
-    ; a stale upper half would send rip to 0x1000F30xx. That page has no alias, so the #PF
+    ; a stale upper half would send rip to 0x1000F40xx. That page has no alias, so the #PF
     ; handler counts the fault and resumes at the low 32 bits. Expected: no fault at all.
 t151_far:
     ; a 32-bit code segment (0x18) for compatibility mode; the GDT grows to 4 entries
     mov dword [abs 0x818], 0x0000FFFF           ; limit
     mov dword [abs 0x81C], 0x00CF9A00           ; P|S|E|RW, G=1 L=0 D=1
     lgdt [rel t151_gdt_ptr]
-    ; PDPT[4] -> PD @0x8000, PD[0] -> PT @0x9000, PT[0xF4] -> phys 0xF4000: only the
+    ; PDPT[4] -> PD @0x8000, PD[0] -> PT @0x9000, PT[0xF5] -> phys 0xF5000: only the
     ; trampoline's page is mapped above 4 GiB
     mov rdi, 0x8000
     xor eax, eax
@@ -1749,7 +1808,7 @@ t151_far:
     rep stosq
     mov dword [abs 0x2000 + 4*8], 0x8007        ; P|RW|US
     mov dword [abs 0x8000], 0x9007              ; P|RW|US
-    mov dword [abs 0x9000 + 0xF4*8], 0xF4007    ; P|RW|US, 4 KiB
+    mov dword [abs 0x9000 + 0xF5*8], 0xF5007    ; P|RW|US, 4 KiB
     ; source: 0x300 qwords 0x300, 0x2FF, ..., 1 at 0x96000; destination 0x98800 cleared
     mov rdi, 0x96000
     mov ecx, 0x300
@@ -1797,8 +1856,8 @@ t151_gdt_ptr:
     dw 0x1F                          ; 4 entries - 1
     dq 0x800
 
-    ; compatibility-mode page (phys 0xF3000, no alias above 4 GiB)
-    times 0x3000 - ($ - $$) db 0xCC
+    ; compatibility-mode page (phys 0xF4000, no alias above 4 GiB)
+    times 0x4000 - ($ - $$) db 0xCC
 [bits 32]
 t151_compat:
     mov esi, 0x96000
@@ -1808,8 +1867,8 @@ t151_compat:
     rep movsb
     jmp dword 0x08:t151_back64       ; back to 64-bit code
 
-    ; trampoline page (phys 0xF4000), executed through its alias at 0x1000F4000
-    times 0x4000 - ($ - $$) db 0xCC
+    ; trampoline page (phys 0xF5000), executed through its alias at 0x1000F5000
+    times 0x5000 - ($ - $$) db 0xCC
 [bits 64]
 t151_tramp:
     mov rax, rsp
@@ -1818,7 +1877,7 @@ t151_tramp:
     pushfq                           ; rflags
     push 0x18                        ; cs: 32-bit code segment
     push t151_compat                 ; rip
-    iretq                            ; to compatibility mode; previous_ip = 0x1000F4xxx
+    iretq                            ; to compatibility mode; previous_ip = 0x1000F5xxx
 
 [bits 16]
     ; reset vector at file offset 0xFFF0

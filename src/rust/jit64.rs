@@ -15,6 +15,8 @@
 //! (the interpreter delivers it immediately, see JIT64_EXIT), or wrote to a page containing
 //! compiled code.
 
+pub mod sse;
+
 use crate::codegen;
 use crate::cpu::cpu;
 use crate::cpu::global_pointers;
@@ -26,7 +28,6 @@ use crate::prefix::{
     PREFIX_REX_PRESENT, PREFIX_REX_W,
 };
 use crate::regs::{CS, DS, ES, FS, GS, SS};
-use crate::wasmgen::wasm_builder::WasmBuilder;
 use crate::wasmgen::wasm_opcodes as op;
 
 /// Set when the interpreter delivers an exception or interrupt, or when a page with compiled
@@ -168,6 +169,9 @@ pub fn gen_modrm_address(ctx: &mut JitContext, m: &Modrm64) {
 /// #NM check as the interpreter's SSE handlers do it (task_switch_test_mmx): the cold branch
 /// commits the deferred lazy flags before the exception is delivered.
 pub fn gen_sse_task_switch_check(ctx: &mut JitContext) {
+    if std::mem::replace(&mut ctx.jit64_sse_checked, true) {
+        return;
+    }
     let cr0_offset = global_pointers::get_creg_offset(0);
     ctx.builder.load_fixed_u8(cr0_offset);
     ctx.builder
@@ -238,55 +242,6 @@ fn gen_sse_read_mem_halves(ctx: &mut JitContext, m: &Modrm64) -> (WasmLocalI64, 
     (lo, hi)
 }
 
-/// dst = dst op src, one lane_op per 64-bit half (pxor/por/pand/paddq)
-pub fn gen_sse_binary64(ctx: &mut JitContext, op: u32, modrm_byte: u8) {
-    gen_sse_task_switch_check(ctx);
-    let r = (modrm_byte >> 3 & 7) as u32 | ctx.cpu.rex_r();
-    let lane_op: fn(&mut WasmBuilder) = match op {
-        0x660FEF => WasmBuilder::xor_i64,
-        0x660FEB => WasmBuilder::or_i64,
-        0x660FDB => WasmBuilder::and_i64,
-        0x660FD4 => WasmBuilder::add_i64,
-        _ => unreachable!(),
-    };
-    let (lo, hi) = if modrm_byte >= 0xC0 {
-        let rm = (modrm_byte & 7) as u32 | ctx.cpu.rex_b();
-        let off = global_pointers::get_reg_xmm_offset(rm);
-        ctx.builder.load_fixed_i64(off);
-        let lo = ctx.builder.set_new_local_i64();
-        ctx.builder.load_fixed_i64(off + 8);
-        let hi = ctx.builder.set_new_local_i64();
-        (lo, hi)
-    }
-    else {
-        let m = decode_modrm(ctx.cpu, modrm_byte);
-        gen_sse_read_mem_halves(ctx, &m)
-    };
-    apply_sse_binary64(ctx, r, &lo, &hi, lane_op);
-    ctx.builder.free_local_i64(lo);
-    ctx.builder.free_local_i64(hi);
-}
-
-fn apply_sse_binary64(
-    ctx: &mut JitContext,
-    dst: u32,
-    lo: &WasmLocalI64,
-    hi: &WasmLocalI64,
-    lane_op: fn(&mut WasmBuilder),
-) {
-    let dst_off = global_pointers::get_reg_xmm_offset(dst);
-    ctx.builder.const_i32(dst_off as i32);
-    ctx.builder.load_fixed_i64(dst_off);
-    ctx.builder.get_local_i64(lo);
-    lane_op(&mut ctx.builder);
-    ctx.builder.store_aligned_i64(0);
-    ctx.builder.const_i32(dst_off as i32 + 8);
-    ctx.builder.load_fixed_i64(dst_off + 8);
-    ctx.builder.get_local_i64(hi);
-    lane_op(&mut ctx.builder);
-    ctx.builder.store_aligned_i64(0);
-}
-
 /// movdqa/movdqu (66/F3 0F 6F): xmm = xmm/m128
 pub fn gen_sse_mov_load(ctx: &mut JitContext, modrm_byte: u8) {
     gen_sse_task_switch_check(ctx);
@@ -324,11 +279,11 @@ pub fn gen_sse_mov_store(ctx: &mut JitContext, modrm_byte: u8) {
         // register to register: copy both halves
         let rm = (modrm_byte & 7) as u32 | ctx.cpu.rex_b();
         let dst_off = global_pointers::get_reg_xmm_offset(rm);
-        ctx.builder.load_fixed_i64(src_off);
         ctx.builder.const_i32(dst_off as i32);
+        ctx.builder.load_fixed_i64(src_off);
         ctx.builder.store_aligned_i64(0);
-        ctx.builder.load_fixed_i64(src_off + 8);
         ctx.builder.const_i32(dst_off as i32 + 8);
+        ctx.builder.load_fixed_i64(src_off + 8);
         ctx.builder.store_aligned_i64(0);
         return;
     }
@@ -366,29 +321,6 @@ fn gen_xmm_store_v128(ctx: &mut JitContext, _r: u32) { ctx.builder.store_v128(0)
 fn gen_xmm_addr(ctx: &mut JitContext, r: u32) {
     ctx.builder
         .const_i32(global_pointers::get_reg_xmm_offset(r) as i32);
-}
-
-/// 66 0F FC/FD/FE (paddb/paddw/paddd) with a register source: one v128 add
-/// 66 0F FC/FD/FE/F8/F9/FA (padd/psub b/w/d) with a register source: one v128 op
-pub fn gen_sse_padd(ctx: &mut JitContext, op: u32, modrm_byte: u8) {
-    gen_sse_task_switch_check(ctx);
-    dbg_assert!(modrm_byte >= 0xC0);
-    let add_op = match op {
-        0x660FFC => op::SIMD_I8X16_ADD,
-        0x660FFD => op::SIMD_I16X8_ADD,
-        0x660FFE => op::SIMD_I32X4_ADD,
-        0x660FF8 => op::SIMD_I8X16_SUB,
-        0x660FF9 => op::SIMD_I16X8_SUB,
-        0x660FFA => op::SIMD_I32X4_SUB,
-        _ => unreachable!(),
-    };
-    let r = (modrm_byte >> 3 & 7) as u32 | ctx.cpu.rex_r();
-    let rm = (modrm_byte & 7) as u32 | ctx.cpu.rex_b();
-    gen_xmm_addr(ctx, r);
-    gen_xmm_load_v128(ctx, r);
-    gen_xmm_load_v128(ctx, rm);
-    ctx.builder.simd_binop(add_op);
-    gen_xmm_store_v128(ctx, r);
 }
 
 /// 66 0F 71/72/73 group shifts by an immediate (imm already read as a constant):
@@ -457,45 +389,6 @@ fn gen_xmm_store_zero(ctx: &mut JitContext, r: u32) {
     gen_xmm_store_v128(ctx, r);
 }
 
-/// 66 0F 70 pshufd (register source): select four dwords by the immediate
-pub fn gen_sse_pshufd(ctx: &mut JitContext, imm: i32, modrm_byte: u8) {
-    gen_sse_task_switch_check(ctx);
-    dbg_assert!(modrm_byte >= 0xC0);
-    let r = (modrm_byte >> 3 & 7) as u32 | ctx.cpu.rex_r();
-    let rm = (modrm_byte & 7) as u32 | ctx.cpu.rex_b();
-    let mut lanes = [0u8; 16];
-    for k in 0..4u32 {
-        let sel = ((imm as u32) >> (2 * k)) & 3;
-        for j in 0..4u32 {
-            lanes[(k * 4 + j) as usize] = (sel * 4 + j) as u8;
-        }
-    }
-    gen_xmm_addr(ctx, r);
-    gen_xmm_load_v128(ctx, rm);
-    gen_xmm_load_v128(ctx, rm);
-    ctx.builder.i8x16_shuffle(&lanes);
-    gen_xmm_store_v128(ctx, r);
-}
-
-/// 66 0F 6C/6D punpcklqdq/punpckhqdq (register source)
-pub fn gen_sse_punpckqdq(ctx: &mut JitContext, op: u32, modrm_byte: u8) {
-    gen_sse_task_switch_check(ctx);
-    dbg_assert!(modrm_byte >= 0xC0);
-    let r = (modrm_byte >> 3 & 7) as u32 | ctx.cpu.rex_r();
-    let rm = (modrm_byte & 7) as u32 | ctx.cpu.rex_b();
-    let lo = op == 0x660F6C;
-    let mut lanes = [0u8; 16];
-    for i in 0..8u32 {
-        lanes[i as usize] = if lo { i as u8 } else { (i + 8) as u8 };
-        lanes[(i + 8) as usize] = if lo { (i + 16) as u8 } else { (i + 24) as u8 };
-    }
-    gen_xmm_addr(ctx, r);
-    gen_xmm_load_v128(ctx, r);
-    gen_xmm_load_v128(ctx, rm);
-    ctx.builder.i8x16_shuffle(&lanes);
-    gen_xmm_store_v128(ctx, r);
-}
-
 /// 66 0F 38 00 pshufb (register source): result[i] = (src[i] & 0x80) == 0 ? dst[src[i] & 15] : 0.
 /// i8x16.swizzle zero-fills out-of-range indices, so the index only needs the 0x0f mask;
 /// the sign test becomes a per-byte select between the swizzled value and zero.
@@ -552,7 +445,7 @@ pub fn gen_sse_palignr(ctx: &mut JitContext, imm: i32, modrm_byte: u8) {
             *lane = (shift as usize + i - 16) as u8;
         }
         gen_xmm_load_v128(ctx, r);
-        gen_xmm_load_v128(ctx, r);
+        ctx.builder.const_v128(&[0; 16]);
         ctx.builder.i8x16_shuffle(&lanes);
     }
     else {
@@ -719,6 +612,8 @@ fn gen_call_wrapper(ctx: &mut JitContext, name: &str, mem: Option<&Modrm64>, arg
     // tlb entry doesn't survive the call
     gen_tlb_cache_reset(ctx);
     ctx.flags64 = Flags64::Unknown;
+    // the handler may set cr0.ts
+    ctx.jit64_sse_checked = false;
     gen_spill_dirty_registers(ctx);
     ctx.builder.const_i32(instruction_ips(ctx));
     ctx.builder.const_i32(ctx.cpu.prefixes as i32);
@@ -858,6 +753,8 @@ pub fn gen_interpret_one(ctx: &mut JitContext, instr_flags: &mut u32) {
     gen_commit_deferred_flags(ctx);
     gen_tlb_cache_reset(ctx);
     ctx.flags64 = Flags64::Unknown;
+    // the handler may set cr0.ts
+    ctx.jit64_sse_checked = false;
     gen_spill_dirty_registers(ctx);
     ctx.builder
         .const_i32((ctx.start_of_current_instruction & 0xFFF) as i32);
@@ -1042,6 +939,8 @@ pub fn instr_8F_jit64(ctx: &mut JitContext, modrm_byte: u8, instr_flags: &mut u3
 #[derive(Copy, Clone, PartialEq)]
 pub enum Flags64 {
     Unknown,
+    /// All flags are in the flags word in memory (no lazy flags)
+    Word,
     /// sub/cmp with the operand size: last_op1 and last_result hold the operands
     Sub(u32),
     Add(u32),
@@ -1171,7 +1070,7 @@ fn gen_tlb_cache_hit_condition(
     address: &WasmLocalI64,
     for_writing: bool,
 ) {
-    dbg_assert!(bits <= 64);
+    dbg_assert!(bits <= 128);
     let c = tlb_cache(ctx);
     ctx.builder.get_local_i64(address);
     ctx.builder.get_local_i64(&c.vbase);
@@ -1405,6 +1304,13 @@ fn gen_condition_from_flags_word(ctx: &mut JitContext, cc: u8) {
             ctx.builder.const_i32(1);
             ctx.builder.and_i32();
         },
+        10 => {
+            // p: bit 2
+            ctx.builder.const_i32(2);
+            ctx.builder.shr_u_i32();
+            ctx.builder.const_i32(1);
+            ctx.builder.and_i32();
+        },
         12 => {
             // l: sf != of
             ctx.builder.const_i32(7);
@@ -1580,6 +1486,10 @@ fn gen_condition_incdec(ctx: &mut JitContext, cc: u8, bits: u32, is_dec: bool) -
 /// Generate a (non-negated) condition from the known lazy flags state, false if not possible.
 /// cc: o=0, b=2, z=4, be=6, s=8, p=10, l=12, le=14
 fn gen_condition_inline(ctx: &mut JitContext, cc: u8) -> bool {
+    if ctx.flags64 == Flags64::Word {
+        gen_condition_from_flags_word(ctx, cc);
+        return true;
+    }
     match ctx.flags64 {
         Flags64::IncDec { bits, is_dec } => {
             return gen_condition_incdec(ctx, cc, bits, is_dec);
@@ -2420,7 +2330,8 @@ fn gen_lookup(ctx: &mut JitContext, bits: u32, address: &WasmLocalI64, access: A
                 8 => "jit64_lookup_read8",
                 16 => "jit64_lookup_read16",
                 32 => "jit64_lookup_read32",
-                _ => "jit64_lookup_read64",
+                64 => "jit64_lookup_read64",
+                _ => "jit64_lookup_read128",
             });
         },
         Access::ReadWrite => {
@@ -3412,7 +3323,7 @@ pub fn gen_shift_by_zero(ctx: &mut JitContext, bits: u32, dst: Opnd) {
 fn gen_save_cf(ctx: &mut JitContext) {
     let known = match ctx.flags64 {
         Flags64::Sub(b) | Flags64::Add(b) | Flags64::Logic(b) => b >= 32,
-        Flags64::Unknown => false,
+        Flags64::Unknown | Flags64::Word => false,
         // inc/dec only defer (gen_incdec); gen_save_cf is the eager path
         Flags64::IncDec { .. } => {
             dbg_assert!(false);

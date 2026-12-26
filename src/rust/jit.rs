@@ -564,6 +564,8 @@ pub struct JitContext<'a> {
     pub wasm_table_index: WasmTableIndex,
     /// 64-bit jit: the operation that last set the lazy flags in the current block, if known
     pub flags64: crate::jit64::Flags64,
+    /// 64-bit jit: whether the current block has checked that sse instructions don't raise #NM
+    pub jit64_sse_checked: bool,
     /// 64-bit jit: the function-wide locals that hold deferred lazy-flag values
     pub jit64_flag_locals: Option<crate::jit64::FlagLocals64>,
     /// 64-bit jit: the deferred lazy-flag state, if the values differ from memory (the
@@ -1602,6 +1604,7 @@ fn jit_generate_module(
         instruction_counter,
         wasm_table_index,
         flags64: crate::jit64::Flags64::Unknown,
+        jit64_sse_checked: false,
         jit64_flag_locals,
         jit64_deferred: None,
         jit64_tlb_cache,
@@ -2486,6 +2489,7 @@ fn jit_generate_basic_block(ctx: &mut JitContext, block: &BasicBlock) {
     ctx.current_instruction = Instruction::Other;
     ctx.previous_instruction = Instruction::Other;
     ctx.flags64 = crate::jit64::Flags64::Unknown;
+    ctx.jit64_sse_checked = false;
     // deferred lazy flags are committed at the end of every block (below and in the
     // conditional-jump glue), so a block always starts with a clean state
     dbg_assert!(ctx.jit64_deferred.is_none());
