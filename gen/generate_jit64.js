@@ -410,6 +410,27 @@ function gen_native(encoding, size, imm, generic)
     return code;
 }
 
+// SSE instructions that jit64::sse::gen_sse compiles natively
+const NATIVE_SSE = new Set([
+    // floating point: arithmetic, comparisons, conversions
+    ...[0x51, 0x58, 0x59, 0x5C, 0x5D, 0x5E, 0x5F, 0xC2].flatMap(x => [0x0F00 | x, 0x660F00 | x, 0xF20F00 | x, 0xF30F00 | x]),
+    0x0F2E, 0x0F2F, 0x660F2E, 0x660F2F, 0xF20F2A, 0xF30F2A, 0xF20F2C, 0xF30F2C,
+    0x0F5A, 0xF20F5A, 0xF30F5A, 0x0F5B, 0xF30FE6,
+    // moves
+    0xF20F10, 0xF20F11, 0xF30F10, 0xF30F11, 0x660F10, 0x660F11, 0x660F28, 0x660F29, 0x0F2B, 0x660F2B, 0x660FE7,
+    0x0F12, 0x0F13, 0x0F16, 0x0F17, 0x660F12, 0x660F13, 0x660F16, 0x660F17,
+    0x660F6E, 0x660F7E, 0xF30F7E, 0x660FD6, 0x0F50, 0x660F50, 0x660FD7,
+    // logic and shuffles
+    0x0F54, 0x0F55, 0x0F56, 0x0F57, 0x660F54, 0x660F55, 0x660F56, 0x660F57, 0x660FDB, 0x660FDF, 0x660FEB, 0x660FEF,
+    0x0F14, 0x0F15, 0x660F14, 0x660F15, 0x0FC6, 0x660FC6, 0x660F70, 0xF20F70, 0xF30F70,
+    0x660F60, 0x660F61, 0x660F62, 0x660F68, 0x660F69, 0x660F6A, 0x660F6C, 0x660F6D,
+    // packed integers
+    0x660F63, 0x660F64, 0x660F65, 0x660F66, 0x660F67, 0x660F6B, 0x660F74, 0x660F75, 0x660F76,
+    0x660FD4, 0x660FD5, 0x660FD8, 0x660FD9, 0x660FDA, 0x660FDC, 0x660FDD, 0x660FDE, 0x660FE0, 0x660FE3,
+    0x660FE4, 0x660FE5, 0x660FE8, 0x660FE9, 0x660FEA, 0x660FEC, 0x660FED, 0x660FEE, 0x660FF4, 0x660FF5,
+    0x660FF8, 0x660FF9, 0x660FFA, 0x660FFB, 0x660FFC, 0x660FFD, 0x660FFE,
+]);
+
 function gen_native_any(encoding, size, imm, generic)
 {
     const op = encoding.opcode;
@@ -466,16 +487,25 @@ function gen_native_any(encoding, size, imm, generic)
 
     // Common 66-prefixed integer SSE instructions, compiled natively: they set no flags and
     // don't touch general-purpose registers, so they skip the interpreter-call ceremony
-    // (flag commit, register spill, tlb cache reset). See jit64::gen_sse_binary64 etc.
+    // (flag commit, register spill, tlb cache reset). See jit64::sse and gen_sse_mov_store etc.
     // Memory-operand forms that aren't covered fall back to the interpreter's wrapper.
-    const sse_nm = `${hex(op >> 16 & 0xFF, 2)}${hex(op >> 8 & 0xFF, 2)}${hex(op & 0xFF, 2)}`;
-    if(op === 0x660FEF || op === 0x660FEB || op === 0x660FDB || op === 0x660FD4)
+    if(NATIVE_SSE.has(op))
     {
-        return [`jit64::gen_sse_binary64(ctx, ${op}, modrm_byte);`];
+        const native = [`jit64::sse::gen_sse(ctx, ${op}, modrm_byte);`];
+        if(encoding.reg_ud)
+        {
+            return [{ type: "if-else", if_blocks: [{ condition: "modrm_byte < 0xC0", body: native }], else_block: { body: generic() } }];
+        }
+        if(encoding.mem_ud)
+        {
+            return [{ type: "if-else", if_blocks: [{ condition: "modrm_byte >= 0xC0", body: native }], else_block: { body: generic() } }];
+        }
+        return native;
     }
+    const sse_nm = `${hex(op >> 16 & 0xFF, 2)}${hex(op >> 8 & 0xFF, 2)}${hex(op & 0xFF, 2)}`;
     if(op === 0x660F6F || op === 0xF30F6F)
     {
-        return ["jit64::gen_sse_mov_load(ctx, modrm_byte);"];
+        return ["jit64::sse::gen_mov_load(ctx, modrm_byte, true);"];
     }
     if(op === 0x660F7F || op === 0xF30F7F)
     {
@@ -484,30 +514,11 @@ function gen_native_any(encoding, size, imm, generic)
     if(op === 0x0F10 || op === 0x0F28)
     {
         // movups/movaps xmm, xmm/m128 (also unaligned, like the interpreter)
-        return ["jit64::gen_sse_mov_load(ctx, modrm_byte);"];
+        return ["jit64::sse::gen_mov_load(ctx, modrm_byte, false);"];
     }
     if(op === 0x0F11 || op === 0x0F29)
     {
         return ["jit64::gen_sse_mov_store(ctx, modrm_byte);"];
-    }
-    if([0x660FFC, 0x660FFD, 0x660FFE, 0x660FF8, 0x660FF9, 0x660FFA].includes(op))
-    {
-        // paddb/paddw/paddd/psubb/psubw/psubd: native for the register form
-        assert(!imm);
-        const mem_wrapper = register_wrapper(encoding, `instr_${sse_nm}_mem`, ["u64", "i32"]);
-        return [{
-            type: "if-else",
-            if_blocks: [{
-                condition: "modrm_byte < 0xC0",
-                body: [
-                    "let addr = jit64::decode_modrm(ctx.cpu, modrm_byte);",
-                    `jit64::gen_generic_mem(ctx, "${mem_wrapper}", &addr, &[jit64::A::I32((modrm_byte >> 3 & 7) as i32 | ctx.cpu.rex_r() as i32)]);`,
-                ],
-            }],
-            else_block: {
-                body: [`jit64::gen_sse_padd(ctx, ${op}, modrm_byte);`],
-            },
-        }];
     }
     if(op === 0x660F71 || op === 0x660F72 || op === 0x660F73)
     {
@@ -533,46 +544,6 @@ function gen_native_any(encoding, size, imm, generic)
             },
         }];
     }
-    if(op === 0x660F70)
-    {
-        assert(imm && imm[1] === "I32");
-        const mem_wrapper = register_wrapper(encoding, `instr_${sse_nm}_mem`, ["u64", "i32", "i32"]);
-        return [{
-            type: "if-else",
-            if_blocks: [{
-                condition: "modrm_byte < 0xC0",
-                body: [
-                    "let addr = jit64::decode_modrm(ctx.cpu, modrm_byte);",
-                    `let imm = ${imm[0]};`,
-                    `jit64::gen_generic_mem(ctx, "${mem_wrapper}", &addr, &[jit64::A::I32((modrm_byte >> 3 & 7) as i32 | ctx.cpu.rex_r() as i32), jit64::A::I32(imm)]);`,
-                ],
-            }],
-            else_block: {
-                body: [
-                    `let imm = ${imm[0]};`,
-                    "jit64::gen_sse_pshufd(ctx, imm, modrm_byte);",
-                ],
-            },
-        }];
-    }
-    if(op === 0x660F6C || op === 0x660F6D)
-    {
-        const mem_wrapper = register_wrapper(encoding, `instr_${sse_nm}_mem`, ["u64", "i32"]);
-        return [{
-            type: "if-else",
-            if_blocks: [{
-                condition: "modrm_byte < 0xC0",
-                body: [
-                    "let addr = jit64::decode_modrm(ctx.cpu, modrm_byte);",
-                    `jit64::gen_generic_mem(ctx, "${mem_wrapper}", &addr, &[jit64::A::I32((modrm_byte >> 3 & 7) as i32 | ctx.cpu.rex_r() as i32)]);`,
-                ],
-            }],
-            else_block: {
-                body: [`jit64::gen_sse_punpckqdq(ctx, ${op}, modrm_byte);`],
-            },
-        }];
-    }
-
     // dst/src: "rm" (the modrm operand), "r" (the modrm reg field), "imm", "eax"
     function modrm_form(bits, operand_code_fn)
     {

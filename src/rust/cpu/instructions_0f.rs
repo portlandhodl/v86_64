@@ -2330,6 +2330,48 @@ fn sse_arith_f32(destination: f32, source: f32, result: f32) -> f32 {
         f32::from_bits(0xFFC0_0000)
     }
 }
+/// The rare cases of the 64-bit jit's native sse instructions (jit64::sse), where the result is a
+/// NaN: run the handler, with the source operand's value
+#[no_mangle]
+pub unsafe fn jit64_sse_slow(opcode: i32, low: u64, high: u64, r: i32) -> i32 {
+    let v128 = reg128 { u64: [low, high] };
+    match opcode {
+        0x0F51 => instr_0F51(v128, r),
+        0x660F51 => instr_660F51(v128, r),
+        0xF20F51 => instr_F20F51(low, r),
+        0xF30F51 => instr_F30F51(low as i32, r),
+        0x0F58 => instr_0F58(v128, r),
+        0x660F58 => instr_660F58(v128, r),
+        0xF20F58 => instr_F20F58(low, r),
+        0xF30F58 => instr_F30F58(low as i32, r),
+        0x0F59 => instr_0F59(v128, r),
+        0x660F59 => instr_660F59(v128, r),
+        0xF20F59 => instr_F20F59(low, r),
+        0xF30F59 => instr_F30F59(low as i32, r),
+        0x0F5C => instr_0F5C(v128, r),
+        0x660F5C => instr_660F5C(v128, r),
+        0xF20F5C => instr_F20F5C(low, r),
+        0xF30F5C => instr_F30F5C(low as i32, r),
+        0x0F5D => instr_0F5D(v128, r),
+        0x660F5D => instr_660F5D(v128, r),
+        0xF20F5D => instr_F20F5D(low, r),
+        0xF30F5D => instr_F30F5D(low as i32, r),
+        0x0F5E => instr_0F5E(v128, r),
+        0x660F5E => instr_660F5E(v128, r),
+        0xF20F5E => instr_F20F5E(low, r),
+        0xF30F5E => instr_F30F5E(low as i32, r),
+        0x0F5F => instr_0F5F(v128, r),
+        0x660F5F => instr_660F5F(v128, r),
+        0xF20F5F => instr_F20F5F(low, r),
+        0xF30F5F => instr_F30F5F(low as i32, r),
+        0x0F5A => instr_0F5A(low, r),
+        0xF20F5A => instr_F20F5A(low, r),
+        0xF30F5A => instr_F30F5A(low as i32, r),
+        _ => dbg_assert!(false),
+    }
+    0
+}
+
 #[inline(always)]
 fn sse_arith_f64(destination: f64, source: f64, result: f64) -> f64 {
     if !result.is_nan() {

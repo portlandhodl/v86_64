@@ -127,6 +127,8 @@ pub struct WasmBuilder {
 
     free_locals_i32: Vec<WasmLocal>,
     free_locals_i64: Vec<WasmLocalI64>,
+    /// locals of other types (f32, f64, v128)
+    free_locals_typed: Vec<WasmLocalTyped>,
     local_count: u8,
     pub arg_local_initial_state: WasmLocal,
     /// Hints for `if`/`br_if` opcodes emitted so far: offsets within the instruction
@@ -153,6 +155,12 @@ impl WasmLocalI64 {
     pub fn idx(&self) -> u8 { self.0 }
     /// Unsafe: see WasmLocal::unsafe_clone
     pub fn unsafe_clone(&self) -> WasmLocalI64 { WasmLocalI64(self.0) }
+}
+
+/// A local of type f32, f64 or v128
+pub struct WasmLocalTyped {
+    idx: u8,
+    wasm_type: u8,
 }
 
 #[derive(Copy, Clone, Eq, Hash, PartialEq)]
@@ -184,6 +192,7 @@ impl WasmBuilder {
 
             free_locals_i32: Vec::with_capacity(8),
             free_locals_i64: Vec::with_capacity(8),
+            free_locals_typed: Vec::new(),
             local_count: 0,
             branch_hints: Vec::new(),
             arg_local_initial_state: WasmLocal(0),
@@ -218,6 +227,7 @@ impl WasmBuilder {
         self.instruction_body.clear();
         self.free_locals_i32.clear();
         self.free_locals_i64.clear();
+        self.free_locals_typed.clear();
         self.local_count = 0;
         self.branch_hints.clear();
         self.arg_count = WASM_MODULE_ARGUMENT_COUNT;
@@ -237,7 +247,10 @@ impl WasmBuilder {
         self.write_export_section();
 
         dbg_assert!(
-            self.local_count as usize == self.free_locals_i32.len() + self.free_locals_i64.len(),
+            self.local_count as usize
+                == self.free_locals_i32.len()
+                    + self.free_locals_i64.len()
+                    + self.free_locals_typed.len(),
             "All locals should have been freed"
         );
 
@@ -248,6 +261,9 @@ impl WasmBuilder {
             let local_index = self.arg_count + i;
             if free_locals_i64.iter().any(|v| v.idx() == local_index) {
                 op::TYPE_I64
+            }
+            else if let Some(l) = self.free_locals_typed.iter().find(|v| v.idx == local_index) {
+                l.wasm_type
             }
             else {
                 dbg_assert!(free_locals_i32.iter().any(|v| v.idx() == local_index));
@@ -913,6 +929,33 @@ impl WasmBuilder {
         self.instruction_body.push(local.idx());
     }
 
+    #[must_use = "local allocated but not used"]
+    pub fn set_new_local_typed(&mut self, wasm_type: u8) -> WasmLocalTyped {
+        let position = self
+            .free_locals_typed
+            .iter()
+            .position(|l| l.wasm_type == wasm_type);
+        let local = match position {
+            Some(i) => self.free_locals_typed.swap_remove(i),
+            None => {
+                let idx = self.local_count + self.arg_count;
+                self.local_count = self.local_count.checked_add(1).unwrap();
+                WasmLocalTyped { idx, wasm_type }
+            },
+        };
+        self.instruction_body.push(op::OP_SETLOCAL);
+        self.instruction_body.push(local.idx);
+        local
+    }
+    pub fn get_local_typed(&mut self, local: &WasmLocalTyped) {
+        self.instruction_body.push(op::OP_GETLOCAL);
+        self.instruction_body.push(local.idx);
+    }
+    pub fn free_local_typed(&mut self, local: WasmLocalTyped) { self.free_locals_typed.push(local) }
+
+    /// An opcode without immediates that has no method of its own (floating point operations)
+    pub fn op(&mut self, opcode: u8) { self.instruction_body.push(opcode) }
+
     pub fn const_i32(&mut self, v: i32) {
         self.instruction_body.push(op::OP_I32CONST);
         write_leb_i32(&mut self.instruction_body, v);
@@ -1082,6 +1125,12 @@ impl WasmBuilder {
     }
     pub fn load_guest_i64(&mut self, byte_offset: u32) {
         self.mem_op(op::OP_I64LOAD, op::MEM_NO_ALIGN, byte_offset)
+    }
+    pub fn load_guest_v128(&mut self, byte_offset: u32) {
+        self.simd_op(op::SIMD_V128_LOAD);
+        self.instruction_body.push(0x40 | op::MEM_NO_ALIGN);
+        self.instruction_body.push(1); // memory index of the guest memory
+        write_leb_u32(&mut self.instruction_body, byte_offset);
     }
     pub fn store_guest_u8(&mut self, byte_offset: u32) {
         self.mem_op(op::OP_I32STORE8, op::MEM_NO_ALIGN, byte_offset)
