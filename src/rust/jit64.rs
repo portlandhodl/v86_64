@@ -142,6 +142,12 @@ pub fn gen_modrm_offset(ctx: &mut JitContext, m: &Modrm64) {
 pub fn gen_modrm_address(ctx: &mut JitContext, m: &Modrm64) {
     gen_modrm_offset(ctx, m);
     let segment_prefix = ctx.cpu.prefixes & PREFIX_MASK_SEGMENT;
+    ctx.jit64_tlb_slot = match m.base {
+        Some(base) if segment_prefix != FS as u16 + 1 && segment_prefix != GS as u16 + 1 => {
+            tlb_slot_of_base(base)
+        },
+        _ => TLB_SLOT_GLOBAL,
+    };
     if segment_prefix == FS as u16 + 1 {
         ctx.builder.load_fixed_i64(global_pointers::fs_base as u32);
         ctx.builder.add_i64();
@@ -594,6 +600,7 @@ pub fn gen_string_movs(ctx: &mut JitContext, bits: u32, fallback: &'static str) 
     let size_bytes = (bits / 8) as i32;
     gen_get_reg(ctx, 64, crate::regs::ESI);
     let src = ctx.builder.set_new_local_i64();
+    ctx.jit64_tlb_slot = tlb_slot_of_base(crate::regs::ESI);
     gen_safe_read(ctx, bits, &src);
     let value = match bits {
         64 => Val::I64(ctx.builder.set_new_local_i64()),
@@ -601,6 +608,7 @@ pub fn gen_string_movs(ctx: &mut JitContext, bits: u32, fallback: &'static str) 
     };
     gen_get_reg(ctx, 64, crate::regs::EDI);
     let dst = ctx.builder.set_new_local_i64();
+    ctx.jit64_tlb_slot = tlb_slot_of_base(crate::regs::EDI);
     gen_safe_write(ctx, bits, &dst, &value);
     match value {
         Val::I32(l) => ctx.builder.free_local(l),
@@ -623,6 +631,7 @@ pub fn gen_string_stos(ctx: &mut JitContext, bits: u32, fallback: &'static str) 
     let value = set_new_val(ctx, bits);
     gen_get_reg(ctx, 64, crate::regs::EDI);
     let dst = ctx.builder.set_new_local_i64();
+    ctx.jit64_tlb_slot = tlb_slot_of_base(crate::regs::EDI);
     gen_safe_write(ctx, bits, &dst, &value);
     value.free(ctx);
     ctx.builder.free_local_i64(dst);
@@ -638,6 +647,7 @@ pub fn gen_string_lods(ctx: &mut JitContext, bits: u32, fallback: &'static str) 
     let size_bytes = (bits / 8) as i32;
     gen_get_reg(ctx, 64, crate::regs::ESI);
     let src = ctx.builder.set_new_local_i64();
+    ctx.jit64_tlb_slot = tlb_slot_of_base(crate::regs::ESI);
     gen_safe_read(ctx, bits, &src);
     ctx.builder.free_local_i64(src);
     gen_set_reg_from_stack(ctx, bits, crate::regs::EAX);
@@ -1113,18 +1123,29 @@ impl TlbCacheLocals {
     }
 }
 
-fn tlb_cache(ctx: &JitContext) -> Option<TlbCacheLocals> {
-    if unsafe { JIT64_TLB_CACHE } {
-        ctx.jit64_tlb_cache.as_ref().map(|c| c.clone())
+/// The number of cached entries. An access uses one of them, chosen at compile time by the kind of
+/// its address (tlb_slot_*), so that code that alternates between, for example, the stack and the
+/// heap hits both; more slots don't make the accesses' code larger.
+pub static mut JIT64_TLB_CACHE_SLOTS: u32 = 4;
+pub fn tlb_cache_slots() -> u32 { unsafe { JIT64_TLB_CACHE_SLOTS } }
+
+const TLB_SLOT_STACK: usize = 0;
+const TLB_SLOT_GLOBAL: usize = 3;
+fn tlb_slot_of_base(base: u32) -> usize {
+    match base {
+        crate::regs::ESP | crate::regs::EBP => TLB_SLOT_STACK,
+        r => 1 + (r & 1) as usize,
     }
-    else {
-        None
-    }
+}
+
+fn tlb_cache(ctx: &JitContext) -> TlbCacheLocals {
+    ctx.jit64_tlb_cache[ctx.jit64_tlb_slot.min(ctx.jit64_tlb_cache.len() - 1)].clone()
 }
 
 /// Invalidate the data tlb cache (at calls into the interpreter, which may change mappings)
 fn gen_tlb_cache_reset(ctx: &mut JitContext) {
-    if let Some(c) = tlb_cache(ctx) {
+    for i in 0..ctx.jit64_tlb_cache.len() {
+        let c = ctx.jit64_tlb_cache[i].clone();
         #[cfg(feature = "mem64")]
         {
             ctx.builder.const_i64(0);
@@ -1151,7 +1172,7 @@ fn gen_tlb_cache_hit_condition(
     for_writing: bool,
 ) {
     dbg_assert!(bits <= 64);
-    let c = tlb_cache(ctx).unwrap();
+    let c = tlb_cache(ctx);
     ctx.builder.get_local_i64(address);
     ctx.builder.get_local_i64(&c.vbase);
     ctx.builder.xor_i64();
@@ -1197,50 +1218,6 @@ fn gen_tlb_cache_hit_condition(
 fn cached_entry_val(c: &TlbCacheLocals) -> Val { Val::I64(c.entry.unsafe_clone()) }
 #[cfg(not(feature = "mem64"))]
 fn cached_entry_val(c: &TlbCacheLocals) -> Val { Val::I32(c.entry.unsafe_clone()) }
-
-/// A new local for a host pointer (i64 under mem64)
-fn new_pointer_local(ctx: &mut JitContext) -> Val {
-    if cfg!(feature = "mem64") {
-        Val::I64(ctx.builder.new_local_i64())
-    }
-    else {
-        Val::I32(ctx.builder.new_local())
-    }
-}
-
-fn set_pointer_local(ctx: &mut JitContext, pointer: &Val) {
-    match pointer {
-        Val::I32(l) => ctx.builder.set_local(l),
-        Val::I64(l) => ctx.builder.set_local_i64(l),
-    }
-}
-
-/// Populate the data tlb cache after a fast-path validated lookup (entry in `entry`)
-fn gen_tlb_cache_populate(ctx: &mut JitContext, address: &WasmLocalI64, entry: &Val) {
-    let c = tlb_cache(ctx).unwrap();
-    ctx.builder.get_local_i64(address);
-    ctx.builder.const_i64(!0xFFF);
-    ctx.builder.and_i64();
-    ctx.builder.set_local_i64(&c.vbase);
-    #[cfg(feature = "mem64")]
-    {
-        let l = match entry {
-            Val::I64(l) => l,
-            Val::I32(_) => unreachable!(),
-        };
-        ctx.builder.get_local_i64(l);
-        ctx.builder.set_local_i64(&c.entry);
-    }
-    #[cfg(not(feature = "mem64"))]
-    {
-        let l = match entry {
-            Val::I32(l) => l,
-            Val::I64(_) => unreachable!(),
-        };
-        ctx.builder.get_local(l);
-        ctx.builder.set_local(&c.entry);
-    }
-}
 
 /// Defer the lazy-flag state of an instruction: keep last_op1/last_result in the flag locals
 /// and record how to commit them. flags_changed covers the flags-word bits the new state
@@ -2135,8 +2112,8 @@ pub unsafe fn jit_page_switch_check64(next_block_phys_low: u32, next_block_phys_
 
 use crate::cpu::cpu::{
     FLAGS_ALL, FLAG_ADJUST, FLAG_CARRY, FLAG_OVERFLOW, FLAG_SUB, OPSIZE_16, OPSIZE_32, OPSIZE_64,
-    OPSIZE_8, TLB_GLOBAL, TLB_HAS_CODE, TLB_HIGH_SIZE, TLB_NOT_EXECUTABLE, TLB_NO_USER,
-    TLB_READONLY, TLB_VALID,
+    OPSIZE_8, TLB_HAS_CODE, TLB_HIGH_SIZE, TLB_NOT_EXECUTABLE, TLB_NO_USER, TLB_READONLY,
+    TLB_VALID,
 };
 use crate::prefix::PREFIX_REX_PRESENT as REX_PRESENT;
 use crate::wasmgen::wasm_builder::{Label, WasmLocal, WasmLocalI64};
@@ -2265,52 +2242,6 @@ pub fn gen_set_reg_from_stack(ctx: &mut JitContext, bits: u32, r: u32) {
 
 fn eip_and_wasm_table_index(ctx: &JitContext) -> i32 {
     (ctx.start_of_current_instruction & 0xFFF) as i32 | (ctx.wasm_table_index.to_u16() as i32) << 16
-}
-
-/// Generate the fast path tlb check for a 64-bit address: returns a local holding the
-/// tlb entry (i32 in the default build, i64 under mem64) and leaves 1 on the stack if the
-/// fast path can be used. The stack copy of the entry continues into the flag checks.
-fn gen_tlb_fast_path_check(
-    ctx: &mut JitContext,
-    bits: u32,
-    address: &WasmLocalI64,
-    for_writing: bool,
-) -> Val {
-    gen_tlb_entry(ctx, address);
-    let entry = if cfg!(feature = "mem64") {
-        let l = ctx.builder.tee_new_local_i64();
-        ctx.builder.wrap_i64_to_i32();
-        Val::I64(l)
-    }
-    else {
-        Val::I32(ctx.builder.tee_new_local())
-    };
-
-    // flags that must be clear (or set) for the fast path
-    let user = if ctx.cpu.cpl3() { TLB_NO_USER } else { 0 };
-    let mask = if for_writing {
-        TLB_VALID | TLB_READONLY | TLB_HAS_CODE | user | crate::cpu::cpu::TLB_IN_MAPPED_RANGE
-    }
-    else {
-        TLB_VALID | user | crate::cpu::cpu::TLB_IN_MAPPED_RANGE
-    };
-    dbg_assert!(mask & (TLB_GLOBAL | TLB_NOT_EXECUTABLE) == 0);
-    ctx.builder.const_i32(mask);
-    ctx.builder.and_i32();
-    ctx.builder.const_i32(TLB_VALID);
-    ctx.builder.eq_i32();
-
-    if bits != 8 {
-        ctx.builder.get_local_i64(address);
-        ctx.builder.wrap_i64_to_i32();
-        ctx.builder.const_i32(0xFFF);
-        ctx.builder.and_i32();
-        ctx.builder.const_i32(0x1000 - (bits / 8) as i32);
-        ctx.builder.le_i32();
-        ctx.builder.and_i32();
-    }
-
-    entry
 }
 
 /// Push the low 32 bits of the tlb entry for the page of a 64-bit address (0 if there is none).
@@ -2457,139 +2388,104 @@ fn gen_store(ctx: &mut JitContext, bits: u32) {
     }
 }
 
-/// Read from memory, push the value (i32 zero-extended for up to 32 bits, i64 for 64 bits).
+#[derive(Copy, Clone)]
+enum Access<'a> {
+    Read,
+    /// With the value to write, which the slow path writes itself where necessary
+    Write(&'a Val),
+    ReadWrite,
+}
+
+/// Look up the page of a memory access. Afterwards, the slot's cached entry is the one for this
+/// access: valid unless it's a scratch buffer of the slow path, see cpu::jit64_lookup. The check of
+/// the cached entry is inline, everything else is in a function of the runtime: it's a large part
+/// of all generated code, and the time that the wasm engine takes to optimise a module (during
+/// which slower code runs) grows with its size.
 /// Exceptions leave the compiled code through exit_with_fault_label.
-pub fn gen_safe_read(ctx: &mut JitContext, bits: u32, address: &WasmLocalI64) {
-    let cache = tlb_cache(ctx);
-    let done = cache.as_ref().map(|_| ctx.builder.block_void());
-    let pointer = cache.as_ref().map(|_| new_pointer_local(ctx));
-    if let Some(c) = &cache {
-        gen_tlb_cache_hit_condition(ctx, bits, address, false);
-        ctx.builder.if_void_likely();
-        gen_pointer_from_entry(ctx, address, &cached_entry_val(c));
-        set_pointer_local(ctx, pointer.as_ref().unwrap());
-        ctx.builder.br(done.unwrap());
+fn gen_lookup(ctx: &mut JitContext, bits: u32, address: &WasmLocalI64, access: Access) {
+    let c = tlb_cache(ctx);
+    let use_cache = unsafe { JIT64_TLB_CACHE };
+    if use_cache {
+        gen_tlb_cache_hit_condition(ctx, bits, address, !matches!(access, Access::Read));
+        ctx.builder.eqz_i32();
+        ctx.builder.if_void_unlikely();
+    }
+
+    ctx.builder.get_local_i64(address);
+    match access {
+        Access::Read => {
+            ctx.builder
+                .const_i32((ctx.start_of_current_instruction & 0xFFF) as i32);
+            ctx.builder.call_fn2_i64_i32_ret(match bits {
+                8 => "jit64_lookup_read8",
+                16 => "jit64_lookup_read16",
+                32 => "jit64_lookup_read32",
+                _ => "jit64_lookup_read64",
+            });
+        },
+        Access::ReadWrite => {
+            ctx.builder.const_i32(eip_and_wasm_table_index(ctx));
+            ctx.builder.call_fn2_i64_i32_ret(match bits {
+                8 => "jit64_lookup_read_write8",
+                16 => "jit64_lookup_read_write16",
+                32 => "jit64_lookup_read_write32",
+                _ => "jit64_lookup_read_write64",
+            });
+        },
+        Access::Write(value) => {
+            value.get(ctx);
+            ctx.builder.const_i32(eip_and_wasm_table_index(ctx));
+            match bits {
+                8 => ctx.builder.call_fn3_i64_i32_i32_ret("jit64_lookup_write8"),
+                16 => ctx.builder.call_fn3_i64_i32_i32_ret("jit64_lookup_write16"),
+                32 => ctx.builder.call_fn3_i64_i32_i32_ret("jit64_lookup_write32"),
+                _ => ctx.builder.call_fn3_i64_i64_i32_ret("jit64_lookup_write64"),
+            }
+        },
+    }
+    #[cfg(not(feature = "mem64"))]
+    ctx.builder.tee_local(&c.entry);
+    ctx.builder.const_i32(crate::cpu::cpu::JIT64_LOOKUP_FAULT);
+    ctx.builder.and_i32();
+    if ctx.jit64_deferred.is_some() {
+        // the exception is delivered after leaving the module and saves the flags: commit the
+        // deferred lazy flags of the previous instructions (this instruction hasn't run yet)
+        ctx.builder.if_void_unlikely();
+        gen_commit_deferred_flags_cold(ctx);
+        ctx.builder.br(ctx.exit_with_fault_label);
         ctx.builder.block_end();
     }
-    let cont = ctx.builder.block_void();
-    let fastpop = cache.as_ref().map(|_| ctx.builder.block_void());
-    let entry = gen_tlb_fast_path_check(ctx, bits, address, false);
-    ctx.builder.br_if_likely(fastpop.unwrap_or(cont));
-
-    // the slow path may deliver a page fault, which reads the flags: commit the deferred
-    // lazy flags of the previous instructions (this instruction hasn't run yet)
-    gen_commit_deferred_flags_cold(ctx);
-    ctx.builder.get_local_i64(address);
-    ctx.builder
-        .const_i32((ctx.start_of_current_instruction & 0xFFF) as i32);
-    ctx.builder.call_fn2_i64_i32_ret(match bits {
-        8 => "safe_read8_slow_jit64",
-        16 => "safe_read16_slow_jit64",
-        32 => "safe_read32s_slow_jit64",
-        _ => "safe_read64s_slow_jit64",
-    });
-    // default: the return value is the entry; mem64: it's a status and the entry is stashed
-    if cfg!(feature = "mem64") {
-        ctx.builder.const_i32(1);
-        ctx.builder.and_i32();
-        ctx.builder.br_if_unlikely(ctx.exit_with_fault_label);
-        codegen::gen_load_slow_entry(ctx);
-        ctx.builder.set_local_i64(match &entry {
-            Val::I64(l) => l,
-            Val::I32(_) => unreachable!(),
-        });
-    }
     else {
-        ctx.builder.tee_local(match &entry {
-            Val::I32(l) => l,
-            Val::I64(_) => unreachable!(),
-        });
-        ctx.builder.const_i32(1);
-        ctx.builder.and_i32();
         ctx.builder.br_if_unlikely(ctx.exit_with_fault_label);
     }
-    if fastpop.is_some() {
-        // the slow path's entry may point into mapped memory or scratch: only the fast
-        // path's entries are cached
-        ctx.builder.br(cont);
-        ctx.builder.block_end(); // fastpop
-        gen_tlb_cache_populate(ctx, address, &entry);
+    #[cfg(feature = "mem64")]
+    {
+        codegen::gen_load_slow_entry(ctx);
+        ctx.builder.set_local_i64(&c.entry);
     }
-    ctx.builder.block_end(); // cont
 
-    gen_pointer_from_entry(ctx, address, &entry);
-    entry.free(ctx);
-    if let Some(pointer) = &pointer {
-        set_pointer_local(ctx, pointer);
-        ctx.builder.block_end(); // done
-        pointer.get(ctx);
-        match pointer {
-            Val::I32(l) => ctx.builder.free_local(l.unsafe_clone()),
-            Val::I64(l) => ctx.builder.free_local_i64(l.unsafe_clone()),
-        }
+    if use_cache {
+        ctx.builder.get_local_i64(address);
+        ctx.builder.const_i64(!0xFFF);
+        ctx.builder.and_i64();
+        ctx.builder.set_local_i64(&c.vbase);
+        ctx.builder.block_end();
     }
+}
+
+/// Read from memory, push the value (i32 zero-extended for up to 32 bits, i64 for 64 bits)
+pub fn gen_safe_read(ctx: &mut JitContext, bits: u32, address: &WasmLocalI64) {
+    gen_lookup(ctx, bits, address, Access::Read);
+    let entry = cached_entry_val(&tlb_cache(ctx));
+    gen_pointer_from_entry(ctx, address, &entry);
     gen_load(ctx, bits);
 }
 
 /// Write a value to memory
 pub fn gen_safe_write(ctx: &mut JitContext, bits: u32, address: &WasmLocalI64, value: &Val) {
-    let cache = tlb_cache(ctx);
-    let done = cache.as_ref().map(|_| ctx.builder.block_void());
-    let pointer = cache.as_ref().map(|_| new_pointer_local(ctx));
-    if let Some(c) = &cache {
-        gen_tlb_cache_hit_condition(ctx, bits, address, true);
-        ctx.builder.if_void_likely();
-        gen_pointer_from_entry(ctx, address, &cached_entry_val(c));
-        set_pointer_local(ctx, pointer.as_ref().unwrap());
-        ctx.builder.br(done.unwrap());
-        ctx.builder.block_end();
-    }
-    let cont = ctx.builder.block_void();
-    let fastpop = cache.as_ref().map(|_| ctx.builder.block_void());
-    let entry = gen_tlb_fast_path_check(ctx, bits, address, true);
-    ctx.builder.br_if_likely(fastpop.unwrap_or(cont));
-
-    gen_write_slow_path(ctx, bits, address, value);
-    // default: the return value is the entry; mem64: it's a status and the entry is stashed
-    if cfg!(feature = "mem64") {
-        ctx.builder.const_i32(1);
-        ctx.builder.and_i32();
-        ctx.builder.br_if_unlikely(ctx.exit_with_fault_label);
-        codegen::gen_load_slow_entry(ctx);
-        ctx.builder.set_local_i64(match &entry {
-            Val::I64(l) => l,
-            Val::I32(_) => unreachable!(),
-        });
-    }
-    else {
-        ctx.builder.tee_local(match &entry {
-            Val::I32(l) => l,
-            Val::I64(_) => unreachable!(),
-        });
-        ctx.builder.const_i32(1);
-        ctx.builder.and_i32();
-        ctx.builder.br_if_unlikely(ctx.exit_with_fault_label);
-    }
-    if fastpop.is_some() {
-        // the slow path's entry may point into mapped memory or scratch: only the fast
-        // path's entries are cached
-        ctx.builder.br(cont);
-        ctx.builder.block_end(); // fastpop
-        gen_tlb_cache_populate(ctx, address, &entry);
-    }
-    ctx.builder.block_end(); // cont
-
+    gen_lookup(ctx, bits, address, Access::Write(value));
+    let entry = cached_entry_val(&tlb_cache(ctx));
     gen_pointer_from_entry(ctx, address, &entry);
-    entry.free(ctx);
-    if let Some(pointer) = &pointer {
-        set_pointer_local(ctx, pointer);
-        ctx.builder.block_end(); // done
-        pointer.get(ctx);
-        match pointer {
-            Val::I32(l) => ctx.builder.free_local(l.unsafe_clone()),
-            Val::I64(l) => ctx.builder.free_local_i64(l.unsafe_clone()),
-        }
-    }
     value.get(ctx);
     gen_store(ctx, bits);
 }
@@ -2623,80 +2519,10 @@ pub fn gen_safe_read_write(
     address: &WasmLocalI64,
     f: &dyn Fn(&mut JitContext),
 ) {
-    let cache = tlb_cache(ctx);
-    let can_use_fast_path = ctx.builder.new_local();
-    let done = cache.as_ref().map(|_| ctx.builder.block_void());
-    let hit_pointer = cache.as_ref().map(|_| new_pointer_local(ctx));
-    if let Some(c) = &cache {
-        gen_tlb_cache_hit_condition(ctx, bits, address, true);
-        ctx.builder.if_void_likely();
-        ctx.builder.const_i32(1);
-        ctx.builder.set_local(&can_use_fast_path);
-        gen_pointer_from_entry(ctx, address, &cached_entry_val(c));
-        set_pointer_local(ctx, hit_pointer.as_ref().unwrap());
-        ctx.builder.br(done.unwrap());
-        ctx.builder.block_end();
-    }
-    let cont = ctx.builder.block_void();
-    let fastpop = cache.as_ref().map(|_| ctx.builder.block_void());
-    let entry = gen_tlb_fast_path_check(ctx, bits, address, true);
-    ctx.builder.tee_local(&can_use_fast_path);
-    ctx.builder.br_if_likely(fastpop.unwrap_or(cont));
-
-    // may deliver a page fault, which reads the flags: commit the deferred lazy flags
-    // (still those of the previous instructions: f runs after this at runtime)
-    gen_commit_deferred_flags_cold(ctx);
-    ctx.builder.get_local_i64(address);
-    ctx.builder.const_i32(eip_and_wasm_table_index(ctx));
-    ctx.builder.call_fn2_i64_i32_ret(match bits {
-        8 => "safe_read_write8_slow_jit64",
-        16 => "safe_read_write16_slow_jit64",
-        32 => "safe_read_write32s_slow_jit64",
-        _ => "safe_read_write64_slow_jit64",
-    });
-    // default: the return value is the entry; mem64: it's a status and the entry is stashed
-    if cfg!(feature = "mem64") {
-        ctx.builder.const_i32(1);
-        ctx.builder.and_i32();
-        ctx.builder.br_if_unlikely(ctx.exit_with_fault_label);
-        codegen::gen_load_slow_entry(ctx);
-        ctx.builder.set_local_i64(match &entry {
-            Val::I64(l) => l,
-            Val::I32(_) => unreachable!(),
-        });
-    }
-    else {
-        ctx.builder.tee_local(match &entry {
-            Val::I32(l) => l,
-            Val::I64(_) => unreachable!(),
-        });
-        ctx.builder.const_i32(1);
-        ctx.builder.and_i32();
-        ctx.builder.br_if_unlikely(ctx.exit_with_fault_label);
-    }
-    if fastpop.is_some() {
-        // the slow path's entry may point into mapped memory or scratch: only the fast
-        // path's entries are cached
-        ctx.builder.br(cont);
-        ctx.builder.block_end(); // fastpop
-        gen_tlb_cache_populate(ctx, address, &entry);
-    }
-    ctx.builder.block_end(); // cont
-
-    gen_pointer_from_entry(ctx, address, &entry);
-    entry.free(ctx);
-    let pointer = if let Some(hit_pointer) = &hit_pointer {
-        set_pointer_local(ctx, hit_pointer);
-        ctx.builder.block_end(); // done
-        hit_pointer.get(ctx);
-        if cfg!(feature = "mem64") {
-            Val::I64(ctx.builder.tee_new_local_i64())
-        }
-        else {
-            Val::I32(ctx.builder.tee_new_local())
-        }
-    }
-    else if cfg!(feature = "mem64") {
+    gen_lookup(ctx, bits, address, Access::ReadWrite);
+    let c = tlb_cache(ctx);
+    gen_pointer_from_entry(ctx, address, &cached_entry_val(&c));
+    let pointer = if cfg!(feature = "mem64") {
         Val::I64(ctx.builder.tee_new_local_i64())
     }
     else {
@@ -2710,7 +2536,15 @@ pub fn gen_safe_read_write(
 
     // the slow path for reading has done all checks, but writes across pages or to mapped
     // memory have to be done by the slow path for writing
-    ctx.builder.get_local(&can_use_fast_path);
+    #[cfg(feature = "mem64")]
+    {
+        ctx.builder.get_local_i64(&c.entry);
+        ctx.builder.wrap_i64_to_i32();
+    }
+    #[cfg(not(feature = "mem64"))]
+    ctx.builder.get_local(&c.entry);
+    ctx.builder.const_i32(TLB_VALID);
+    ctx.builder.and_i32();
     ctx.builder.eqz_i32();
     ctx.builder.if_void_unlikely();
     {
@@ -2720,19 +2554,12 @@ pub fn gen_safe_read_write(
         ctx.builder.br_if_unlikely(ctx.exit_with_fault_label);
     }
     ctx.builder.block_end();
-    ctx.builder.free_local(can_use_fast_path);
 
     pointer.get(ctx);
     value.get(ctx);
     gen_store(ctx, bits);
     pointer.free(ctx);
     value.free(ctx);
-    if let Some(hit_pointer) = &hit_pointer {
-        match hit_pointer {
-            Val::I32(l) => ctx.builder.free_local(l.unsafe_clone()),
-            Val::I64(l) => ctx.builder.free_local_i64(l.unsafe_clone()),
-        }
-    }
 }
 
 /// Compute the address of a memory operand into a new local
@@ -3138,6 +2965,7 @@ pub fn gen_push64_value(ctx: &mut JitContext, value: &Val) {
     ctx.builder.const_i64(8);
     ctx.builder.sub_i64();
     let new_rsp = ctx.builder.set_new_local_i64();
+    ctx.jit64_tlb_slot = TLB_SLOT_STACK;
     gen_safe_write(ctx, 64, &new_rsp, value);
     let new_rsp = Val::I64(new_rsp);
     gen_set_reg(ctx, 64, crate::regs::ESP, &new_rsp);
@@ -3148,6 +2976,7 @@ pub fn gen_push64_value(ctx: &mut JitContext, value: &Val) {
 pub fn gen_pop64(ctx: &mut JitContext, r: u32) {
     gen_get_reg(ctx, 64, crate::regs::ESP);
     let rsp = ctx.builder.set_new_local_i64();
+    ctx.jit64_tlb_slot = TLB_SLOT_STACK;
     gen_safe_read(ctx, 64, &rsp);
     let value = set_new_val(ctx, 64);
     ctx.builder.get_local_i64(&rsp);
@@ -3163,6 +2992,7 @@ pub fn gen_pop64(ctx: &mut JitContext, r: u32) {
 pub fn gen_ret64(ctx: &mut JitContext, imm16: u32) {
     gen_get_reg(ctx, 64, crate::regs::ESP);
     let rsp = ctx.builder.set_new_local_i64();
+    ctx.jit64_tlb_slot = TLB_SLOT_STACK;
     gen_safe_read(ctx, 64, &rsp);
     let target = ctx.builder.set_new_local_i64();
     ctx.builder.get_local_i64(&rsp);

@@ -5689,6 +5689,108 @@ pub unsafe fn safe_write_slow_jit_impl(
     }
 }
 
+/// Set in the result of the jit64_lookup_* functions if the access raised an exception. Never set
+/// in an entry that is returned: entries of memory-mapped pages take the slow path.
+pub const JIT64_LOOKUP_FAULT: i32 = TLB_IN_MAPPED_RANGE;
+
+/// The out-of-line part of the 64-bit jit's memory accesses, called when an access misses the
+/// module's cached tlb entries (see jit64::gen_lookup). Results (returned directly, or stashed in
+/// jit_slow_path_entry under mem64):
+/// - the page's tlb entry, with TLB_VALID, if the access can be done inline. It may be cached and
+///   used for other accesses that its flags allow
+/// - an entry without TLB_VALID, only for this access, if the slow path was needed (page
+///   crossing, memory-mapped io, first access to a page, page with code)
+/// - JIT64_LOOKUP_FAULT, if an exception has to be delivered after leaving the module
+#[inline(always)]
+unsafe fn jit64_lookup(
+    addr: u64,
+    bitsize: i32,
+    for_writing: bool,
+    slow: impl FnOnce() -> i32,
+) -> i32 {
+    let entry = tlb_pick_entry_for_access(addr);
+    let mask = TLB_VALID
+        | TLB_IN_MAPPED_RANGE
+        | if *cpl == 3 { TLB_NO_USER } else { 0 }
+        | if for_writing { TLB_READONLY | TLB_HAS_CODE } else { 0 };
+    if entry as i32 & mask == TLB_VALID && (addr & 0xFFF) as i32 <= 0x1000 - bitsize / 8 {
+        return jit_slow_result(entry);
+    }
+    // the slow paths stash or return an entry with clear flag bits, or return 1
+    let result = slow();
+    if result & 1 != 0 {
+        JIT64_LOOKUP_FAULT
+    }
+    else {
+        result
+    }
+}
+
+#[no_mangle]
+pub unsafe fn jit64_lookup_read8(addr: u64, eip: i32) -> i32 {
+    jit64_lookup(addr, 8, false, || safe_read8_slow_jit64(addr, eip))
+}
+#[no_mangle]
+pub unsafe fn jit64_lookup_read_write8(addr: u64, eip_and_wasm_table_index: i32) -> i32 {
+    jit64_lookup(addr, 8, true, || {
+        safe_read_write8_slow_jit64(addr, eip_and_wasm_table_index)
+    })
+}
+#[no_mangle]
+pub unsafe fn jit64_lookup_write8(addr: u64, value: i32, eip_and_wasm_table_index: i32) -> i32 {
+    jit64_lookup(addr, 8, true, || {
+        safe_write8_slow_jit64(addr, value, eip_and_wasm_table_index)
+    })
+}
+#[no_mangle]
+pub unsafe fn jit64_lookup_read16(addr: u64, eip: i32) -> i32 {
+    jit64_lookup(addr, 16, false, || safe_read16_slow_jit64(addr, eip))
+}
+#[no_mangle]
+pub unsafe fn jit64_lookup_read_write16(addr: u64, eip_and_wasm_table_index: i32) -> i32 {
+    jit64_lookup(addr, 16, true, || {
+        safe_read_write16_slow_jit64(addr, eip_and_wasm_table_index)
+    })
+}
+#[no_mangle]
+pub unsafe fn jit64_lookup_write16(addr: u64, value: i32, eip_and_wasm_table_index: i32) -> i32 {
+    jit64_lookup(addr, 16, true, || {
+        safe_write16_slow_jit64(addr, value, eip_and_wasm_table_index)
+    })
+}
+#[no_mangle]
+pub unsafe fn jit64_lookup_read32(addr: u64, eip: i32) -> i32 {
+    jit64_lookup(addr, 32, false, || safe_read32s_slow_jit64(addr, eip))
+}
+#[no_mangle]
+pub unsafe fn jit64_lookup_read_write32(addr: u64, eip_and_wasm_table_index: i32) -> i32 {
+    jit64_lookup(addr, 32, true, || {
+        safe_read_write32s_slow_jit64(addr, eip_and_wasm_table_index)
+    })
+}
+#[no_mangle]
+pub unsafe fn jit64_lookup_write32(addr: u64, value: i32, eip_and_wasm_table_index: i32) -> i32 {
+    jit64_lookup(addr, 32, true, || {
+        safe_write32_slow_jit64(addr, value, eip_and_wasm_table_index)
+    })
+}
+#[no_mangle]
+pub unsafe fn jit64_lookup_read64(addr: u64, eip: i32) -> i32 {
+    jit64_lookup(addr, 64, false, || safe_read64s_slow_jit64(addr, eip))
+}
+#[no_mangle]
+pub unsafe fn jit64_lookup_read_write64(addr: u64, eip_and_wasm_table_index: i32) -> i32 {
+    jit64_lookup(addr, 64, true, || {
+        safe_read_write64_slow_jit64(addr, eip_and_wasm_table_index)
+    })
+}
+#[no_mangle]
+pub unsafe fn jit64_lookup_write64(addr: u64, value: u64, eip_and_wasm_table_index: i32) -> i32 {
+    jit64_lookup(addr, 64, true, || {
+        safe_write64_slow_jit64(addr, value, eip_and_wasm_table_index)
+    })
+}
+
 // 64-bit address variants of the slow paths, for the 64-bit jit
 #[no_mangle]
 pub unsafe fn safe_read8_slow_jit64(addr: u64, eip: i32) -> i32 {

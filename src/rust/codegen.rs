@@ -1386,7 +1386,8 @@ pub fn bug_gen_safe_read_write_page_fault(bits: i32, addr: u32) {
 unsafe fn tlb_data_base() -> u32 { &tlb_data[0] as *const i64 as u32 }
 
 /// Load the stashed slow-path entry (call right after a safe_*_slow_jit call that returned 0).
-/// Only called under mem64, but must exist in both builds.
+/// Only used under mem64.
+#[cfg(feature = "mem64")]
 pub fn gen_load_slow_entry(ctx: &mut JitContext) {
     ctx.builder
         .load_fixed_i64(&raw const crate::cpu::cpu::jit_slow_path_entry as u32);
