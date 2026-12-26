@@ -148,6 +148,15 @@ RTC.prototype.set_state = function(state)
     this.cmos_diag_status = state[14] || 0;
 };
 
+/** @param {number} delta */
+RTC.prototype.shift_timers = function(delta)
+{
+    this.last_update += delta;
+    if(this.next_interrupt) this.next_interrupt += delta;
+    if(this.next_interrupt_alarm) this.next_interrupt_alarm += delta;
+    if(this.update_interrupt_time) this.update_interrupt_time += delta;
+};
+
 RTC.prototype.timer = function(time, legacy_mode)
 {
     this.rtc_time += time - this.last_update;

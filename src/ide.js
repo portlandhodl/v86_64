@@ -920,6 +920,7 @@ function IDEInterface(channel, interface_nr, buffer, is_cd)
     this.last_io_id = 0;
     this.in_progress_io_ids = new Map();
     this.cancelled_io_ids = new Set();
+    this.io_idle_callbacks = [];
 
     // ATAPI-only
     /** @type {number} */
@@ -2832,7 +2833,25 @@ IDEInterface.prototype.read_buffer = function(start, length, callback)
         dbg_assert(removed);
 
         callback(data);
+
+        if(this.in_progress_io_ids.size === 0)
+        {
+            this.io_idle_callbacks.splice(0).forEach(f => f());
+        }
     }, { signal: abort.signal });
+};
+
+/**
+ * Resolves when no read is in progress. Reads that are in progress can't be saved in a state image.
+ * @return {!Promise}
+ */
+IDEInterface.prototype.wait_until_io_idle = function()
+{
+    if(this.in_progress_io_ids.size === 0)
+    {
+        return Promise.resolve();
+    }
+    return new Promise(resolve => { this.io_idle_callbacks.push(resolve); });
 };
 
 IDEInterface.prototype.cancel_io_operations = function()
@@ -2843,6 +2862,7 @@ IDEInterface.prototype.cancel_io_operations = function()
         abort.abort();
     }
     this.in_progress_io_ids.clear();
+    this.io_idle_callbacks.splice(0).forEach(f => f());
 };
 
 IDEInterface.prototype.get_state = function()
@@ -2882,6 +2902,9 @@ IDEInterface.prototype.get_state = function()
 
 IDEInterface.prototype.set_state = function(state)
 {
+    // don't let a read from before the restore complete into the restored state
+    this.cancel_io_operations();
+
     this.sector_count_reg = state[0];
     this.cylinder_count = state[1];
     this.lba_high_reg = state[2];

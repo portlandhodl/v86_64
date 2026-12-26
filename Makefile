@@ -481,6 +481,7 @@ tests/api/memhog tests/api/memhog64: tests/api/memhog.rs
 api-tests: build/v86-debug.wasm
 	./tests/api/clean-shutdown.js
 	./tests/api/state.js
+	./tests/api/state-fresh.js
 	./tests/api/reset.js
 	./tests/api/floppy.js
 	./tests/api/parallel.js
