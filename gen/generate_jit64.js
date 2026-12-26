@@ -487,7 +487,7 @@ function gen_native_any(encoding, size, imm, generic)
 
     // Common 66-prefixed integer SSE instructions, compiled natively: they set no flags and
     // don't touch general-purpose registers, so they skip the interpreter-call ceremony
-    // (flag commit, register spill, tlb cache reset). See jit64::sse and gen_sse_mov_load etc.
+    // (flag commit, register spill, tlb cache reset). See jit64::sse and gen_sse_mov_store etc.
     // Memory-operand forms that aren't covered fall back to the interpreter's wrapper.
     if(NATIVE_SSE.has(op))
     {
@@ -505,7 +505,7 @@ function gen_native_any(encoding, size, imm, generic)
     const sse_nm = `${hex(op >> 16 & 0xFF, 2)}${hex(op >> 8 & 0xFF, 2)}${hex(op & 0xFF, 2)}`;
     if(op === 0x660F6F || op === 0xF30F6F)
     {
-        return ["jit64::gen_sse_mov_load(ctx, modrm_byte);"];
+        return ["jit64::sse::gen_mov_load(ctx, modrm_byte, true);"];
     }
     if(op === 0x660F7F || op === 0xF30F7F)
     {
@@ -514,7 +514,7 @@ function gen_native_any(encoding, size, imm, generic)
     if(op === 0x0F10 || op === 0x0F28)
     {
         // movups/movaps xmm, xmm/m128 (also unaligned, like the interpreter)
-        return ["jit64::gen_sse_mov_load(ctx, modrm_byte);"];
+        return ["jit64::sse::gen_mov_load(ctx, modrm_byte, false);"];
     }
     if(op === 0x0F11 || op === 0x0F29)
     {

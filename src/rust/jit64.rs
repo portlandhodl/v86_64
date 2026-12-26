@@ -223,53 +223,6 @@ pub fn gen_cli(ctx: &mut JitContext) {
     ctx.builder.block_end();
 }
 
-/// Read the low and high 64-bit halves of the memory operand of an SSE instruction into
-/// locals. Two independent 64-bit reads, so a page-crossing access faults like
-/// safe_read128s (and the second read hits the data tlb cache).
-fn gen_sse_read_mem_halves(ctx: &mut JitContext, m: &Modrm64) -> (WasmLocalI64, WasmLocalI64) {
-    gen_modrm_address(ctx, m);
-    let addr = ctx.builder.set_new_local_i64();
-    gen_safe_read(ctx, 64, &addr);
-    let lo = ctx.builder.set_new_local_i64();
-    ctx.builder.get_local_i64(&addr);
-    ctx.builder.const_i64(8);
-    ctx.builder.add_i64();
-    let addr2 = ctx.builder.set_new_local_i64();
-    gen_safe_read(ctx, 64, &addr2);
-    let hi = ctx.builder.set_new_local_i64();
-    ctx.builder.free_local_i64(addr);
-    ctx.builder.free_local_i64(addr2);
-    (lo, hi)
-}
-
-/// movdqa/movdqu (66/F3 0F 6F): xmm = xmm/m128
-pub fn gen_sse_mov_load(ctx: &mut JitContext, modrm_byte: u8) {
-    gen_sse_task_switch_check(ctx);
-    let r = (modrm_byte >> 3 & 7) as u32 | ctx.cpu.rex_r();
-    let (lo, hi) = if modrm_byte >= 0xC0 {
-        let rm = (modrm_byte & 7) as u32 | ctx.cpu.rex_b();
-        let off = global_pointers::get_reg_xmm_offset(rm);
-        ctx.builder.load_fixed_i64(off);
-        let lo = ctx.builder.set_new_local_i64();
-        ctx.builder.load_fixed_i64(off + 8);
-        let hi = ctx.builder.set_new_local_i64();
-        (lo, hi)
-    }
-    else {
-        let m = decode_modrm(ctx.cpu, modrm_byte);
-        gen_sse_read_mem_halves(ctx, &m)
-    };
-    let dst_off = global_pointers::get_reg_xmm_offset(r);
-    ctx.builder.const_i32(dst_off as i32);
-    ctx.builder.get_local_i64(&lo);
-    ctx.builder.store_aligned_i64(0);
-    ctx.builder.const_i32(dst_off as i32 + 8);
-    ctx.builder.get_local_i64(&hi);
-    ctx.builder.store_aligned_i64(0);
-    ctx.builder.free_local_i64(lo);
-    ctx.builder.free_local_i64(hi);
-}
-
 /// movdqa/movdqu store (66/F3 0F 7F): xmm/m128 = xmm
 pub fn gen_sse_mov_store(ctx: &mut JitContext, modrm_byte: u8) {
     gen_sse_task_switch_check(ctx);

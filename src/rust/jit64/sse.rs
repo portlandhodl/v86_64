@@ -128,6 +128,79 @@ fn store_zero_i64(ctx: &mut JitContext, offset: u32) {
     ctx.builder.store_aligned_i64(0);
 }
 
+/// Load a whole register (movdqa, movaps, movups, ...) from a register or memory.
+///
+/// Processors forward a store to a load that is contained in it, but stall if the load needs data
+/// of several recent stores. Scalar instructions store the low half only, so copies between
+/// registers use halves, except for the integer moves, which are followed by packed instructions.
+pub fn gen_mov_load(ctx: &mut JitContext, modrm_byte: u8, is_integer: bool) {
+    gen_sse_task_switch_check(ctx);
+    let r = xmm(reg_field(ctx, modrm_byte));
+    let (src, _) = gen_src(ctx, 128, modrm_byte, 0);
+    match src {
+        Src::Xmm(offset) if !is_integer => {
+            for i in [0, 8] {
+                ctx.builder.const_i32((r + i) as i32);
+                ctx.builder.load_fixed_i64(offset + i);
+                ctx.builder.store_aligned_i64(0);
+            }
+        },
+        _ => {
+            ctx.builder.const_i32(r as i32);
+            src.v128(ctx);
+            ctx.builder.store_v128(0);
+        },
+    }
+    src.free(ctx);
+}
+
+/// xorps/xorpd/pxor of a register with itself
+fn gen_zero(ctx: &mut JitContext, r: u32) {
+    ctx.builder.const_i32(xmm(r) as i32);
+    ctx.builder.const_v128(&[0; 16]);
+    ctx.builder.store_v128(0);
+}
+
+/// andps, andnps, orps, xorps and the pd forms. In halves: these are mostly used on scalars (to
+/// negate, for the absolute value), whose low half was just stored (see gen_mov_load)
+fn gen_float_logic(ctx: &mut JitContext, opcode: u32, modrm_byte: u8) {
+    let r = xmm(reg_field(ctx, modrm_byte));
+    let (src, _) = gen_src(ctx, 128, modrm_byte, 0);
+    let mut halves = vec![];
+    for i in [0, 8] {
+        match &src {
+            Src::Xmm(offset) => ctx.builder.load_fixed_i64(offset + i),
+            Src::Mem(p) => {
+                p.get(ctx);
+                if cfg!(feature = "mem64") {
+                    ctx.builder.load_guest_i64(i);
+                }
+                else {
+                    ctx.builder.load_unaligned_i64(i);
+                }
+            },
+        }
+        halves.push(ctx.builder.set_new_local_i64());
+    }
+    src.free(ctx);
+    for (half, i) in halves.into_iter().zip([0, 8]) {
+        ctx.builder.const_i32((r + i) as i32);
+        ctx.builder.load_fixed_i64(r + i);
+        if opcode & 0xFF == 0x55 {
+            ctx.builder.const_i64(-1);
+            ctx.builder.xor_i64();
+        }
+        ctx.builder.get_local_i64(&half);
+        match opcode & 0xFF {
+            0x54 | 0x55 => ctx.builder.and_i64(),
+            0x56 => ctx.builder.or_i64(),
+            _ => ctx.builder.xor_i64(),
+        }
+        ctx.builder.store_aligned_i64(0);
+        ctx.builder.free_local_i64(half);
+    }
+}
+
 /// dst = simd op (dst, src), or op (src, dst) if swapped
 fn gen_packed(ctx: &mut JitContext, modrm_byte: u8, simd_op: u32, swapped: bool) {
     let r = xmm(reg_field(ctx, modrm_byte));
@@ -592,7 +665,7 @@ pub fn gen_sse(ctx: &mut JitContext, opcode: u32, modrm_byte: u8) {
     let is_reg = modrm_byte >= 0xC0;
     match opcode {
         // full register moves
-        0x660F10 | 0x660F28 => return gen_sse_mov_load(ctx, modrm_byte),
+        0x660F10 | 0x660F28 => return gen_mov_load(ctx, modrm_byte, false),
         0x660F11 | 0x660F29 | 0x0F2B | 0x660F2B | 0x660FE7 => {
             return gen_sse_mov_store(ctx, modrm_byte)
         },
@@ -850,16 +923,24 @@ pub fn gen_sse(ctx: &mut JitContext, opcode: u32, modrm_byte: u8) {
             src.free(ctx);
         },
 
+        0x0F57 | 0x660F57 | 0x660FEF
+            if is_reg && reg_field(ctx, modrm_byte) == rm_field(ctx, modrm_byte) =>
+        {
+            let r = reg_field(ctx, modrm_byte);
+            gen_zero(ctx, r)
+        },
+        0x0F54..=0x0F57 | 0x660F54..=0x660F57 => gen_float_logic(ctx, opcode, modrm_byte),
+
         _ if matches!(opcode & 0xFF, 0x51 | 0x58 | 0x59 | 0x5C..=0x5F) => {
             gen_arith(ctx, opcode, modrm_byte)
         },
         _ => {
             let (simd_op, swapped) = match opcode {
-                0x0F54 | 0x660F54 | 0x660FDB => (op::SIMD_V128_AND, false),
+                0x660FDB => (op::SIMD_V128_AND, false),
                 // ~dst & src: wasm complements the second operand
-                0x0F55 | 0x660F55 | 0x660FDF => (op::SIMD_V128_ANDNOT, true),
-                0x0F56 | 0x660F56 | 0x660FEB => (op::SIMD_V128_OR, false),
-                0x0F57 | 0x660F57 | 0x660FEF => (op::SIMD_V128_XOR, false),
+                0x660FDF => (op::SIMD_V128_ANDNOT, true),
+                0x660FEB => (op::SIMD_V128_OR, false),
+                0x660FEF => (op::SIMD_V128_XOR, false),
                 0x660F63 => (0x65, false), // packsswb
                 0x660F64 => (0x27, false), // pcmpgtb
                 0x660F65 => (0x31, false), // pcmpgtw

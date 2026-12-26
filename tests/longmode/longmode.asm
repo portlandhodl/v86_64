@@ -1547,6 +1547,69 @@ t127_loop:
     add rbx, rcx
     mov [r15 + 159*8], rbx
 
+    ; ======== test 160/161: 16-byte memory operand across a page boundary ========
+    mov rax, 0x0102030405060708
+    mov [abs qword 0x401FFFF8], rax
+    mov rax, 0x1112131415161718
+    mov [abs qword 0x40200000], rax
+    mov dword [abs 0x5008], 0        ; unmap the second page: the #PF handler maps it again
+    invlpg [abs 0x40200000]
+    pxor xmm5, xmm5
+    paddq xmm5, [abs 0x401FFFF8]     ; faults with cr2=0x40200000, then restarts
+    movhlps xmm6, xmm5
+    paddq xmm5, xmm6
+    movq [r15 + 160*8], xmm5         ; the sum of both halves (not added twice)
+    movups xmm6, [abs 0x401FFFF8]    ; mapped
+    xorps xmm6, [abs 0x401FFFF8 - 8]
+    movhlps xmm6, xmm6
+    movq [r15 + 161*8], xmm6
+
+    ; ======== test 162: conditions after ucomisd (unordered, less, equal, greater) ========
+    xor ebx, ebx
+%macro t162_conditions 2
+    xor eax, eax
+    ucomisd %1, %2
+    jna %%not_a
+    or eax, 1
+%%not_a:
+    ucomisd %1, %2
+    jnae %%not_ae
+    or eax, 2
+%%not_ae:
+    ucomisd %1, %2
+    je %%not_ne
+    or eax, 4
+%%not_ne:
+    ucomisd %1, %2
+    jnp %%not_p
+    or eax, 8
+%%not_p:
+    ucomisd %1, %2
+    mov ecx, 0
+    mov edx, 0
+    mov esi, 0
+    mov edi, 64
+    setbe cl
+    setnp dl
+    cmovb esi, edi
+    mov edi, 0
+    adc edi, 0
+    shl ecx, 4
+    shl edx, 5
+    shl edi, 7
+    or eax, ecx
+    or eax, edx
+    or eax, esi
+    or eax, edi
+    shl rbx, 8
+    or rbx, rax
+%endmacro
+    t162_conditions xmm3, xmm1
+    t162_conditions xmm3, xmm4
+    t162_conditions xmm3, xmm3
+    t162_conditions xmm4, xmm3
+    mov [r15 + 162*8], rbx
+
     ; ======== test 151/152: compatibility-mode code entered from the jit cache after 64-bit
     ; code above 4 GiB (out of line: it needs pages of its own) ========
     jmp t151_far

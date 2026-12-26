@@ -192,6 +192,9 @@ const expected = [
     0xFFF8000000005678n, // 157: ... also if the source is one
     0x45014000n,         // 158: ucomisd flags
     0x8000000080000004n, // 159: cvttsd2si
+    0x121416181A1C1E20n, // 160: a 16-byte operand whose second page faults
+    0x1010101010101010n, // 161: ... or is mapped
+    0xD8F43227n,         // 162: conditions after ucomisd
 ];
 
 const emulator = new V86({
