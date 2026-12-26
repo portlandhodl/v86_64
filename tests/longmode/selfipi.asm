@@ -80,7 +80,7 @@ zero_gdt:
     or  eax, 0x80000001          ; CR0.PE|CR0.PG
     mov cr0, eax
 
-    o32 jmp 0x08:longmode
+    jmp dword 0x08:longmode
 
 [bits 64]
 longmode:
