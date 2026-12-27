@@ -22,7 +22,7 @@ use crate::cpu::cpu;
 use crate::cpu::global_pointers;
 use crate::cpu_context::CpuContext;
 use crate::gen;
-use crate::jit::{is_near_end_of_page, JitContext, JIT_INSTR_BLOCK_BOUNDARY_FLAG};
+use crate::jit::{JitContext, JIT_INSTR_BLOCK_BOUNDARY_FLAG};
 use crate::prefix::{
     PREFIX_66, PREFIX_67, PREFIX_F2, PREFIX_F3, PREFIX_MASK_REX, PREFIX_MASK_SEGMENT,
     PREFIX_REX_PRESENT, PREFIX_REX_W,
@@ -689,6 +689,7 @@ pub fn gen_generic_mem(ctx: &mut JitContext, name: &str, m: &Modrm64, args: &[A]
 /// Run the current instruction in the interpreter (for encodings that the 64-bit jit doesn't
 /// decode itself), then leave the compiled code. Its bytes must have been consumed by the caller.
 pub fn gen_interpret_one(ctx: &mut JitContext, instr_flags: &mut u32) {
+    dbg_assert!(ctx.cpu.is_64());
     gen_profile_count(ctx, "interpret_one");
     gen_commit_deferred_flags(ctx);
     ctx.flags64 = Flags64::Unknown;
@@ -3474,7 +3475,7 @@ pub fn gen_xchg(ctx: &mut JitContext, bits: u32, r: u32, other: Opnd) {
 fn next_instructions_overwrite_flags(ctx: &JitContext) -> bool {
     let mut cpu = ctx.cpu.clone();
     for _ in 0..4 {
-        if cpu.eip >= ctx.block_end || is_near_end_of_page(cpu.eip) {
+        if cpu.eip >= ctx.block_end {
             return false;
         }
         let start = cpu.eip;

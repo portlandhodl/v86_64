@@ -474,6 +474,10 @@ pub struct BasicBlock {
     pub is_entry_block: bool,
     pub ty: BasicBlockType,
     pub has_sti: bool,
+    /// The block consists of a single instruction that crosses the end of the page (or ends there):
+    /// run it in the interpreter. Only in 64-bit mode, where last_instruction_addr is the
+    /// instruction's address and end_addr the end of the page.
+    pub crosses_page: bool,
     pub number_of_instructions: u32,
 }
 
@@ -595,6 +599,13 @@ pub const JIT_INSTR_BLOCK_BOUNDARY_FLAG: u32 = 1 << 0;
 
 pub fn is_near_end_of_page(address: u64) -> bool {
     address & 0xFFF >= 0x1000 - MAX_INSTRUCTION_LENGTH as u64
+}
+
+/// Whether instructions at the given address aren't compiled, because they might cross the end of
+/// the page. In 64-bit mode only those that do are left to the interpreter, which is called by the
+/// compiled code (see BasicBlock::crosses_page)
+fn is_cut_off_at_end_of_page(address: u64, state_flags: CachedStateFlags) -> bool {
+    !state_flags.is_64() && is_near_end_of_page(address)
 }
 
 pub fn jit_find_cache_entry(phys_address: u64, state_flags: CachedStateFlags) -> CachedCode {
@@ -721,8 +732,9 @@ fn jit_find_basic_blocks(
         max_pages: u32,
         marked_as_entry: &mut HashSet<u64>,
         to_visit_stack: &mut Vec<u64>,
+        state_flags: CachedStateFlags,
     ) -> Option<u64> {
-        if is_near_end_of_page(virt_target) {
+        if is_cut_off_at_end_of_page(virt_target, state_flags) {
             return None;
         }
         let phys_target = match cpu::translate_address_read_no_side_effects(virt_target) {
@@ -808,6 +820,7 @@ fn jit_find_basic_blocks(
             max_pages,
             &mut marked_as_entry,
             &mut to_visit_stack,
+            cpu.state_flags,
         );
         dbg_assert!(ok.is_some());
         dbg_assert!(marked_as_entry.contains(&virt_addr));
@@ -826,7 +839,7 @@ fn jit_find_basic_blocks(
             continue;
         }
 
-        if is_near_end_of_page(phys_addr) {
+        if is_cut_off_at_end_of_page(phys_addr, cpu.state_flags) {
             // Empty basic block, don't insert
             profiler::stat_increment(stat::COMPILE_CUT_OFF_AT_END_OF_PAGE);
             continue;
@@ -841,17 +854,44 @@ fn jit_find_basic_blocks(
             ty: BasicBlockType::Exit,
             is_entry_block: false,
             has_sti: false,
+            crosses_page: false,
             number_of_instructions: 0,
         };
+        let page_end = (phys_addr & !0xFFF) + 0x1000;
         loop {
             let addr_before_instruction = current_address;
             let mut cpu = &mut CpuContext {
                 eip: current_address,
+                page_end,
                 ..cpu
             };
             let analysis = analysis::analyze_step(&mut cpu);
             let has_next_instruction = !analysis.no_next_instruction;
             current_address = cpu.eip;
+
+            if cpu.is_64() && current_address >= page_end {
+                if current_block.number_of_instructions == 0 {
+                    current_block.crosses_page = true;
+                    current_block.number_of_instructions = 1;
+                    current_block.last_instruction_addr = addr_before_instruction;
+                    current_block.end_addr = page_end;
+                    current_block.ty = BasicBlockType::AbsoluteEip;
+                }
+                else if !current_block.has_sti {
+                    // continue in a block with only this instruction
+                    to_visit_stack.push(to_visit & !0xFFF | addr_before_instruction & 0xFFF);
+                    current_block.ty = BasicBlockType::Normal {
+                        next_block_addr: Some(addr_before_instruction),
+                        jump_offset: 0,
+                        jump_offset_is_32: true,
+                    };
+                }
+                else {
+                    // not possible: sti isn't compiled near the end of a page (see below)
+                    dbg_assert!(false);
+                }
+                break;
+            }
 
             dbg_assert!(Page::page_of(current_address) == Page::page_of(addr_before_instruction));
             let current_virt_addr = to_visit & !0xFFF | current_address as u64 & 0xFFF;
@@ -893,7 +933,10 @@ fn jit_find_basic_blocks(
                         // handle_irqs may be called)
 
                         if basic_blocks.contains_key(&current_address) {
-                            dbg_assert!(!is_near_end_of_page(current_address));
+                            dbg_assert!(!is_cut_off_at_end_of_page(
+                                current_address,
+                                cpu.state_flags
+                            ));
                             current_block.ty = BasicBlockType::Normal {
                                 next_block_addr: Some(current_address),
                                 jump_offset: 0,
@@ -916,7 +959,10 @@ fn jit_find_basic_blocks(
                     dbg_assert!(has_next_instruction);
                     to_visit_stack.push(current_virt_addr);
 
-                    let next_block_addr = if is_near_end_of_page(current_address) {
+                    let next_block_addr = if is_cut_off_at_end_of_page(
+                        current_address,
+                        cpu.state_flags,
+                    ) {
                         None
                     }
                     else {
@@ -933,6 +979,7 @@ fn jit_find_basic_blocks(
                             max_pages,
                             &mut marked_as_entry,
                             &mut to_visit_stack,
+                            cpu.state_flags,
                         ),
                         condition,
                         jump_offset: offset,
@@ -966,6 +1013,7 @@ fn jit_find_basic_blocks(
                             max_pages,
                             &mut marked_as_entry,
                             &mut to_visit_stack,
+                            cpu.state_flags,
                         ),
                         jump_offset: offset,
                         jump_offset_is_32: is_32,
@@ -993,7 +1041,7 @@ fn jit_find_basic_blocks(
                 },
             }
 
-            if is_near_end_of_page(current_address) {
+            if is_cut_off_at_end_of_page(current_address, cpu.state_flags) {
                 profiler::stat_increment(stat::COMPILE_CUT_OFF_AT_END_OF_PAGE);
                 break;
             }
@@ -1155,6 +1203,7 @@ fn jit_analyze_and_generate(
 
     let cpu = CpuContext {
         eip: 0,
+        page_end: 0,
         prefixes: 0,
         cs_offset,
         state_flags,
@@ -1171,7 +1220,9 @@ fn jit_analyze_and_generate(
 
     for b in basic_blocks.iter() {
         // Remove this assertion once page-crossing jit is enabled
-        dbg_assert!(Page::page_of(b.addr) == Page::page_of(b.end_addr));
+        dbg_assert!(
+            Page::page_of(b.addr) == Page::page_of(b.end_addr - b.crosses_page as u64)
+        );
         pages.insert(Page::page_of(b.addr));
     }
 
@@ -2445,7 +2496,7 @@ fn jit_generate_basic_block(ctx: &mut JitContext, block: &BasicBlock) {
     let stop_addr = block.end_addr;
 
     // First iteration of do-while assumes the caller confirms this condition
-    dbg_assert!(!is_near_end_of_page(start_addr));
+    dbg_assert!(!is_cut_off_at_end_of_page(start_addr, ctx.cpu.state_flags));
 
     if cfg!(feature = "profiler") {
         ctx.builder.const_i64(start_addr as i64);
@@ -2458,6 +2509,7 @@ fn jit_generate_basic_block(ctx: &mut JitContext, block: &BasicBlock) {
     ctx.builder.set_local(&ctx.instruction_counter);
 
     ctx.cpu.eip = start_addr;
+    ctx.cpu.page_end = (start_addr & !0xFFF) + 0x1000;
     ctx.current_instruction = Instruction::Other;
     ctx.previous_instruction = Instruction::Other;
     ctx.flags64 = crate::jit64::Flags64::Unknown;
@@ -2467,6 +2519,13 @@ fn jit_generate_basic_block(ctx: &mut JitContext, block: &BasicBlock) {
     dbg_assert!(ctx.jit64_deferred.is_none());
     ctx.dirty_registers64 = 0xFFFF;
     ctx.block_end = stop_addr;
+
+    if block.crosses_page {
+        ctx.cpu.prefixes = 0;
+        ctx.start_of_current_instruction = start_addr;
+        crate::jit64::gen_interpret_one(ctx, &mut 0);
+        return;
+    }
 
     loop {
         let mut instruction = 0;
@@ -2519,7 +2578,10 @@ fn jit_generate_basic_block(ctx: &mut JitContext, block: &BasicBlock) {
             break;
         }
 
-        if was_block_boundary || is_near_end_of_page(end_addr) || end_addr > stop_addr {
+        if was_block_boundary
+            || is_cut_off_at_end_of_page(end_addr, ctx.cpu.state_flags)
+            || end_addr > stop_addr
+        {
             dbg_log!(
                 "Overlapping basic blocks start={:x} expected_end={:x} end={:x} was_block_boundary={} near_end_of_page={}",
                 start_addr,
@@ -2566,7 +2628,7 @@ pub fn jit_increase_hotness_and_maybe_compile(
         profiler::stat_increment(stat::RUN_INTERPRETED_NEW_PAGE);
     }
 
-    if !is_near_end_of_page(phys_address) {
+    if !is_cut_off_at_end_of_page(phys_address, state_flags) {
         entry_points.insert(phys_address as u16 & 0xFFF);
     }
 
