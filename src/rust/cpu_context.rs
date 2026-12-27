@@ -41,9 +41,7 @@ impl CpuContext {
     }
 
     #[inline]
-    fn crosses_page(&self, bytes: u64) -> bool {
-        self.is_64() && self.eip + bytes > self.page_end
-    }
+    fn crosses_page(&self, bytes: u64) -> bool { self.is_64() && self.eip + bytes > self.page_end }
 
     pub fn read_imm8(&mut self) -> u8 {
         if self.is_64() {
@@ -81,8 +79,7 @@ impl CpuContext {
     }
     pub fn read_imm64(&mut self) -> u64 {
         dbg_assert!(self.is_64());
-        let v =
-            if self.crosses_page(8) { 0 } else { unsafe { memory::read64s(self.eip) as u64 } };
+        let v = if self.crosses_page(8) { 0 } else { unsafe { memory::read64s(self.eip) as u64 } };
         self.eip += 8;
         v
     }

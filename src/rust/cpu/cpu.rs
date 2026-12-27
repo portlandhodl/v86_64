@@ -650,6 +650,9 @@ pub unsafe fn tlb_invalidate_page(address: u64) {
 // silently survive flush/invalidate
 pub static mut valid_tlb_entries: [u64; 10000] = [0; 10000];
 pub static mut valid_tlb_entries_count: i32 = 0;
+/// The first entries of valid_tlb_entries that have been found to be global by clear_tlb, which
+/// doesn't need to look at them again: they are either still global or not in the TLB any more
+static mut valid_tlb_entries_global_count: i32 = 0;
 
 pub static mut in_jit: bool = false;
 
@@ -3385,6 +3388,8 @@ pub unsafe fn do_page_walk(
     if side_effects && tlb_pick_entry(addr) == 0 {
         if valid_tlb_entries_count == VALID_TLB_ENTRY_MAX {
             profiler::stat_increment(stat::TLB_FULL);
+            // also drop those that aren't in the tlb any more
+            valid_tlb_entries_global_count = 0;
             clear_tlb();
             // also clear global entries if tlb is almost full after clearing non-global pages
             if valid_tlb_entries_count > VALID_TLB_ENTRY_MAX * 3 / 4 {
@@ -3424,6 +3429,10 @@ pub unsafe fn do_page_walk(
         // from the fast path of memory accesses
         let tlb_entry = memory::tlb_host_base(high) ^ (page << 12) | info_bits as u64;
         dbg_assert!(high & 0xFFF == 0);
+        if info_bits & TLB_GLOBAL == 0 && tlb_pick_entry(addr) as i32 & TLB_GLOBAL != 0 {
+            // the page was global, but isn't any more
+            valid_tlb_entries_global_count = 0;
+        }
         tlb_put_entry(addr, tlb_entry);
 
         jit::update_tlb_code(page, Page::page_of(high));
@@ -3452,6 +3461,7 @@ pub unsafe fn full_clear_tlb() {
         }
     }
     valid_tlb_entries_count = 0;
+    valid_tlb_entries_global_count = 0;
 
     if CHECK_TLB_INVARIANTS {
         #[allow(static_mut_refs)]
@@ -3467,8 +3477,8 @@ pub unsafe fn clear_tlb() {
     // clear tlb excluding global pages
     *last_virt_eip64 = -1;
     jit_tlb_flush();
-    let mut global_page_offset = 0;
-    for i in 0..valid_tlb_entries_count {
+    let mut global_page_offset = valid_tlb_entries_global_count;
+    for i in valid_tlb_entries_global_count..valid_tlb_entries_count {
         let page = valid_tlb_entries[i as usize] as u64;
         // only the flag bits, which live in the low half of the entry
         let entry = if page < 0x10_0000 {
@@ -3500,6 +3510,12 @@ pub unsafe fn clear_tlb() {
         }
     }
     valid_tlb_entries_count = global_page_offset;
+    valid_tlb_entries_global_count = global_page_offset;
+    #[cfg(debug_assertions)]
+    for i in 0..valid_tlb_entries_global_count {
+        let entry = tlb_pick_entry(valid_tlb_entries[i as usize] << 12) as i32;
+        dbg_assert!(entry == 0 || entry & TLB_GLOBAL != 0);
+    }
 
     if CHECK_TLB_INVARIANTS {
         #[allow(static_mut_refs)]
@@ -3908,18 +3924,12 @@ pub fn tlb_set_has_code_multiple(physical_pages: &HashSet<Page>, has_code: bool)
     check_tlb_invariants();
 }
 
-pub fn check_tlb_invariants() {
-    if !CHECK_TLB_INVARIANTS {
-        return;
-    }
-
+/// Every translation cached for compiled code has to match the tlb
+pub fn check_jit_tlb_invariants() {
     #[allow(static_mut_refs)]
     for (user, table) in unsafe { jit_tlb.iter().enumerate() } {
         for e in table {
-            for (tag, forbidden) in [
-                (e.read_tag, 0),
-                (e.write_tag, TLB_READONLY | TLB_HAS_CODE),
-            ] {
+            for (tag, forbidden) in [(e.read_tag, 0), (e.write_tag, TLB_READONLY | TLB_HAS_CODE)] {
                 if tag != JIT_TLB_NO_PAGE {
                     let entry = unsafe { tlb_pick_entry_for_access(tag) };
                     let forbidden =
@@ -3930,6 +3940,14 @@ pub fn check_tlb_invariants() {
             }
         }
     }
+}
+
+pub fn check_tlb_invariants() {
+    if !CHECK_TLB_INVARIANTS {
+        return;
+    }
+
+    check_jit_tlb_invariants();
 
     for i in 0..unsafe { valid_tlb_entries_count } {
         let page = unsafe { valid_tlb_entries[i as usize] } as u64;

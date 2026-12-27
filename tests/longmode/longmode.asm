@@ -1610,6 +1610,162 @@ t127_loop:
     t162_conditions xmm4, xmm3
     mov [r15 + 162*8], rbx
 
+    ; ======== test 163: code at all offsets around the end of a page, which continues on a page
+    ; that isn't physically contiguous ========
+    mov edi, 0xA00000                ; the next physical page: int3
+    mov ecx, 64
+    mov al, 0xCC
+    rep stosb
+    mov dword [abs 0x5008], 0xC00087 ; 0x40200000 -> phys 0xC00000 (0x401FF000 is at 0x9FF000)
+    invlpg [abs 0x40200000]
+    xor ebx, ebx
+    mov r8d, 1
+t163_next_offset:
+    call t163_copy
+    mov r10d, 4
+t163_loop:
+    call r9
+    imul rbx, rbx, 31
+    add rbx, rax
+    dec r10d
+    jnz t163_loop
+    inc r8d
+    cmp r8d, t163_code_end - t163_code
+    jne t163_next_offset
+    mov [r15 + 163*8], rbx
+
+    ; ======== test 164: page fault in the second half of an instruction ========
+    mov dword [abs 0x5008], 0xA00087
+    invlpg [abs 0x40200000]
+    mov r8d, 9
+    call t163_copy
+    call r9
+    call r9
+    call r9
+    mov dword [abs 0x5008], 0        ; the #PF handler maps it again
+    invlpg [abs 0x40200000]
+    call r9
+    mov [r15 + 164*8], rax
+    jmp t165
+
+t163_copy:                           ; copy t163_code to r9 = 0x40200000 - r8
+    mov esi, t163_code
+    mov edi, 0x40200000
+    sub rdi, r8
+    mov r9, rdi
+    mov ecx, t163_code_end - t163_code
+    rep movsb
+    ret
+t163_code:
+    mov ecx, 5
+    mov rax, 0x0123456789ABCDEF
+.loop:
+    lea rax, [rax*2 + rcx + 0x12345678]
+    test cl, 1
+    jz .even
+    xor rax, 0x5A5A5A5A
+.even:
+    dec ecx
+    jnz .loop
+    ret
+t163_code_end:
+
+    ; ======== test 165: remapping a page that has been read and written ========
+    ; (this and the following tests are repeated, as the interpreter only leaves a short loop for
+    ; compiled code after some iterations)
+t165:
+    mov r12d, 500
+t165_repeat:
+    mov qword [abs 0xA00100], 1
+    mov qword [abs 0xC00100], 2
+    xor ebx, ebx
+    xor r8d, r8d
+t165_loop:
+    mov eax, 0xA00087
+    mov ecx, 0xC00087
+    test r8d, 1
+    cmovnz eax, ecx
+    mov [abs 0x5008], eax
+    test r8d, 2
+    jz t165_invlpg
+    mov rax, cr3
+    mov cr3, rax
+    jmp t165_flushed
+t165_invlpg:
+    invlpg [abs 0x40200100]
+t165_flushed:
+    shl rbx, 4
+    add rbx, [abs 0x40200100]
+    mov [abs 0x40200108], r8
+    mov rax, [abs 0x40200100]        ; the first accesses of a page take the slow path, these don't
+    mov [abs 0x40200108], r8
+    inc r8d
+    cmp r8d, 8
+    jne t165_loop
+    shl rbx, 4
+    add rbx, [abs 0xA00108]
+    shl rbx, 4
+    add rbx, [abs 0xC00108]
+    dec r12d
+    jnz t165_repeat
+    mov [r15 + 165*8], rbx
+
+    ; ======== test 166: writing to code in a page that is also written as data, directly and
+    ; through an alias ========
+    mov dword [abs 0x5008], 0xA00087 ; phys 0xB00000 is also at 0x40300000
+    invlpg [abs 0x40300000]
+    mov r12d, 500
+t166_repeat:
+    mov rax, 0x0000C300000000B8      ; mov eax, imm32; ret
+    mov [abs 0xB00000], rax
+    xor ebx, ebx
+    mov r8d, 1
+t166_loop:
+    mov r9d, 0xB00000
+    mov r10d, 0x40300000
+    test r8d, 2                      ; two times each, as they share an entry of jit_tlb
+    cmovnz r9, r10
+    mov [r9 + 0x800], r8
+    mov [r9 + 1], r8d
+    mov r10d, 0xB00000
+    call r10
+    lea rbx, [rbx + rbx*2]
+    add rbx, rax
+    call r10
+    lea rbx, [rbx + rbx*2]
+    add rbx, rax
+    add rbx, [r9 + 0x800]
+    inc r8d
+    cmp r8d, 13
+    jne t166_loop
+    dec r12d
+    jnz t166_repeat
+    mov [r15 + 166*8], rbx
+
+    ; ======== test 167: read-modify-write across pages, alternating with one within a page ========
+    mov dword [abs 0x5008], 0xC00087
+    invlpg [abs 0x40200000]
+    mov r12d, 500
+t167_repeat:
+    mov qword [abs 0x401FFFFC], 0
+    mov qword [abs 0x401FFFF0], 0
+    mov r8d, 1
+    mov rdx, 0x0000000300000001
+t167_loop:
+    add [abs 0x401FFFFC], rdx
+    add [abs 0x401FFFF0], r8
+    inc r8d
+    cmp r8d, 9
+    jne t167_loop
+    dec r12d
+    jnz t167_repeat
+    mov eax, [abs 0xC00000]          ; 24
+    shl rax, 8
+    add eax, [abs 0x9FFFFC]          ; 8
+    shl rax, 8
+    add rax, [abs 0x9FFFF0]          ; 36
+    mov [r15 + 167*8], rax
+
     ; ======== test 151/152: compatibility-mode code entered from the jit cache after 64-bit
     ; code above 4 GiB (out of line: it needs pages of its own) ========
     jmp t151_far

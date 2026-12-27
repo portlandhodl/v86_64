@@ -959,15 +959,13 @@ fn jit_find_basic_blocks(
                     dbg_assert!(has_next_instruction);
                     to_visit_stack.push(current_virt_addr);
 
-                    let next_block_addr = if is_cut_off_at_end_of_page(
-                        current_address,
-                        cpu.state_flags,
-                    ) {
-                        None
-                    }
-                    else {
-                        Some(current_address)
-                    };
+                    let next_block_addr =
+                        if is_cut_off_at_end_of_page(current_address, cpu.state_flags) {
+                            None
+                        }
+                        else {
+                            Some(current_address)
+                        };
 
                     current_block.ty = BasicBlockType::ConditionalJump {
                         next_block_addr,
@@ -1220,9 +1218,7 @@ fn jit_analyze_and_generate(
 
     for b in basic_blocks.iter() {
         // Remove this assertion once page-crossing jit is enabled
-        dbg_assert!(
-            Page::page_of(b.addr) == Page::page_of(b.end_addr - b.crosses_page as u64)
-        );
+        dbg_assert!(Page::page_of(b.addr) == Page::page_of(b.end_addr - b.crosses_page as u64));
         pages.insert(Page::page_of(b.addr));
     }
 

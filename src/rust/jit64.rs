@@ -1844,8 +1844,7 @@ pub unsafe fn jit_page_switch_check64(next_block_phys_low: u32, next_block_phys_
 
 use crate::cpu::cpu::{
     FLAGS_ALL, FLAG_ADJUST, FLAG_CARRY, FLAG_OVERFLOW, FLAG_SUB, OPSIZE_16, OPSIZE_32, OPSIZE_64,
-    OPSIZE_8, TLB_HIGH_SIZE, TLB_NOT_EXECUTABLE, TLB_NO_USER,
-    TLB_VALID,
+    OPSIZE_8, TLB_HIGH_SIZE, TLB_NOT_EXECUTABLE, TLB_NO_USER, TLB_VALID,
 };
 use crate::prefix::PREFIX_REX_PRESENT as REX_PRESENT;
 use crate::wasmgen::wasm_builder::{Label, WasmLocal, WasmLocalI64};
