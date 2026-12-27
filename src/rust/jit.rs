@@ -151,6 +151,7 @@ pub fn rust_init() {
     #[allow(static_mut_refs)]
     unsafe {
         JIT_STATE.write(JitState::create_and_initialise());
+        cpu::jit_tlb_flush();
     }
 
     use std::panic;
@@ -571,10 +572,6 @@ pub struct JitContext<'a> {
     /// 64-bit jit: the deferred lazy-flag state, if the values differ from memory (the
     /// compile-time part; the values live in jit64_flag_locals)
     pub jit64_deferred: Option<crate::jit64::DeferredFlags64>,
-    /// 64-bit jit: the function-wide locals of the data tlb cache (jit64::TlbCacheLocals)
-    pub jit64_tlb_cache: Vec<crate::jit64::TlbCacheLocals>,
-    /// The slot of jit64_tlb_cache for the next memory access (set with its address)
-    pub jit64_tlb_slot: usize,
     /// 64-bit jit: the 16 general purpose registers
     pub register_locals64: Vec<WasmLocalI64>,
     /// 64-bit jit: registers whose local may differ from memory (bitmask, within a block)
@@ -1554,22 +1551,6 @@ fn jit_generate_module(
     else {
         None
     };
-    // ... and the data tlb cache in these (jit64::gen_tlb_cache_hit_condition)
-    let jit64_tlb_cache = if state_flags.is_64() {
-        (0..crate::jit64::tlb_cache_slots())
-            .map(|_| crate::jit64::TlbCacheLocals {
-                vbase: builder.new_local_i64(),
-                #[cfg(feature = "mem64")]
-                entry: builder.new_local_i64(),
-                #[cfg(not(feature = "mem64"))]
-                entry: builder.new_local(),
-            })
-            .collect()
-    }
-    else {
-        Vec::new()
-    };
-
     // with chaining, the exit code looks up the next entry point and continues here if it's
     // in this module (see jit64::gen_chain_to_next_module / codegen::gen_chain_to_next_module32)
     let reenter_label = if chaining { Some(builder.loop_void()) } else { None };
@@ -1607,8 +1588,6 @@ fn jit_generate_module(
         jit64_sse_checked: false,
         jit64_flag_locals,
         jit64_deferred: None,
-        jit64_tlb_cache,
-        jit64_tlb_slot: 0,
         register_locals64,
         dirty_registers64: 0xFFFF,
         block_end: 0,
@@ -2424,13 +2403,6 @@ fn jit_generate_module(
         ctx.builder.free_local_i64(fl.result);
         ctx.builder.free_local(fl.cf);
     }
-    for c in std::mem::take(&mut ctx.jit64_tlb_cache) {
-        ctx.builder.free_local_i64(c.vbase);
-        #[cfg(feature = "mem64")]
-        ctx.builder.free_local_i64(c.entry);
-        #[cfg(not(feature = "mem64"))]
-        ctx.builder.free_local(c.entry);
-    }
     // parameters, not allocated locals
     ctx.register_locals64.clear();
     ctx.builder
@@ -2971,7 +2943,6 @@ pub unsafe fn set_jit_config(index: u32, value: u32) {
         8 => crate::jit64::JIT64_DEFER_FLAGS = value != 0,
         9 => crate::jit64::JIT64_TLB_CACHE = value != 0,
         10 => JIT32_CHAINING = value != 0,
-        11 => crate::jit64::JIT64_TLB_CACHE_SLOTS = value.clamp(1, 4),
         _ => dbg_assert!(false),
     }
 }
@@ -2989,7 +2960,6 @@ pub unsafe fn get_jit_config(index: u32) -> u32 {
         8 => crate::jit64::JIT64_DEFER_FLAGS as u32,
         9 => crate::jit64::JIT64_TLB_CACHE as u32,
         10 => JIT32_CHAINING as u32,
-        11 => crate::jit64::JIT64_TLB_CACHE_SLOTS,
         _ => 0,
     }
 }

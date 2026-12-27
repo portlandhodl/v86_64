@@ -45,9 +45,9 @@ fn gen_src(ctx: &mut JitContext, bits: u32, modrm_byte: u8, imm_len: u32) -> (Sr
     // instruction
     let imm = if imm_len != 0 { ctx.cpu.read_imm8() } else { 0 };
     let address = gen_modrm_address_local(ctx, &m);
-    gen_lookup(ctx, bits, &address, Access::Read);
-    let entry = cached_entry_val(&tlb_cache(ctx));
-    gen_pointer_from_entry(ctx, &address, &entry);
+    let entry = gen_lookup(ctx, bits, &address, Access::Read).entry;
+    gen_pointer(ctx, &address, &entry);
+    entry.free(ctx);
     ctx.builder.free_local_i64(address);
     let pointer = if cfg!(feature = "mem64") {
         Val::I64(ctx.builder.set_new_local_i64())
