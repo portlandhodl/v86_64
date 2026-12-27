@@ -1766,6 +1766,34 @@ t167_loop:
     add rax, [abs 0x9FFFF0]          ; 36
     mov [r15 + 167*8], rax
 
+    ; ======== test 168: flags after a conditional jump to the next instruction, which is also
+    ; reached with the flags of another instruction ========
+    xor ebx, ebx
+    mov ecx, 3000
+t168_loop:
+    test cl, 1
+    jnz t168_other
+    mov rax, rcx
+    cmp rax, 5000                    ; cf=1, zf=0
+    jz t168_next
+t168_next:
+    setc dl
+    setz dh
+    movzx eax, dl
+    movzx edx, dh
+    lea eax, [rax + rdx*2]
+    imul rbx, rbx, 31
+    add rbx, rax
+    dec ecx
+    jnz t168_loop
+    mov [r15 + 168*8], rbx
+    jmp t168_done
+t168_other:
+    mov eax, 5
+    and eax, 2                       ; cf=0, zf=1
+    jmp t168_next
+t168_done:
+
     ; ======== test 151/152: compatibility-mode code entered from the jit cache after 64-bit
     ; code above 4 GiB (out of line: it needs pages of its own) ========
     jmp t151_far

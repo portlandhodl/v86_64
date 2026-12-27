@@ -200,6 +200,7 @@ const expected = [
     0x1212121267n,       // 165: remapping a page that has been read and written
     0x2E3C7C31F6n,       // 166: writing to code in a page that is also written as data
     0x180824n,           // 167: read-modify-write across pages
+    0x602F2BB826CA32DCn, // 168: flags after a conditional jump to the next instruction
 ];
 
 const emulator = new V86({

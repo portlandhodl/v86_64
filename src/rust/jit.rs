@@ -2234,6 +2234,11 @@ fn jit_generate_module(
                                 ctx.builder.block_end();
                                 ctx.builder.set_local(target_block);
                             }
+                            else {
+                                // jump to the next instruction: the condition doesn't matter, but
+                                // the flags do (no-op for 16/32-bit code)
+                                crate::jit64::gen_commit_deferred_flags(ctx);
+                            }
                         }
                         else if branch_taken_is_fallthrough {
                             handle_case(Case::BranchNotTaken, true);
