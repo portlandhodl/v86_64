@@ -1790,7 +1790,10 @@ pub fn set_tlb_code(
     // no entry points for non-executable pages: cycle_internal enters the jitted code through
     // them without fetching (and checking nx) first
     let entry = unsafe { cpu::tlb_pick_entry(virt_page << 12) } as i32;
-    if entry & (cpu::TLB_VALID | cpu::TLB_NOT_EXECUTABLE) != cpu::TLB_VALID {
+    // for the same reason, none for user code on pages the user can't access (the physical page may
+    // be mapped elsewhere with access)
+    let no_user = if state_flags.cpl3() { cpu::TLB_NO_USER } else { 0 };
+    if entry & (cpu::TLB_VALID | cpu::TLB_NOT_EXECUTABLE | no_user) != cpu::TLB_VALID {
         cpu::clear_tlb_code(virt_page);
         return;
     }
