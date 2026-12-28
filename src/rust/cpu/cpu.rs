@@ -438,9 +438,72 @@ pub static mut tlb_high_entry: [u64; TLB_HIGH_SIZE] = [0; TLB_HIGH_SIZE];
 // for pages at or above 4 GiB); dropped whenever the slot is evicted
 pub static mut tlb_code_high: [Option<ptr::NonNull<Code>>; TLB_HIGH_SIZE] = [None; TLB_HIGH_SIZE];
 
+// Translations used by the inline memory accesses of the 64-bit jit (jit64::gen_lookup): a small
+// direct-mapped cache of the TLB above, shared by all modules, one table for each privilege level.
+// An entry is only a hit for accesses that need no further checks, so everything else (permissions,
+// pages with code, memory-mapped io, page crossing) is a miss and handled by jit64_lookup.
+//
+// Every entry is a copy of a valid TLB entry: whenever one is changed or removed, the copy has to be
+// removed as well (jit_tlb_invalidate_page, jit_tlb_flush).
+#[repr(C, align(32))]
+#[derive(Copy, Clone)]
+pub struct JitTlbEntry {
+    /// The page's address (all 64 bits) if reads are allowed, JIT_TLB_NO_PAGE otherwise
+    pub read_tag: u64,
+    /// The same for writes (and read-modify-writes)
+    pub write_tag: u64,
+    /// The TLB entry without its flags: xor with an address in the page gives the host address
+    pub entry: u64,
+}
+pub const JIT_TLB_SIZE: usize = 256;
+/// Not page-aligned, so it's different from all pages
+const JIT_TLB_NO_PAGE: u64 = 1;
+/// Indexed by cpl == 3, then by the low bits of the page number. Initialised by rust_init
+pub static mut jit_tlb: [[JitTlbEntry; JIT_TLB_SIZE]; 2] = [[JitTlbEntry {
+    read_tag: 0,
+    write_tag: 0,
+    entry: 0,
+}; JIT_TLB_SIZE]; 2];
+
+pub unsafe fn jit_tlb_flush() {
+    #[allow(static_mut_refs)]
+    for table in jit_tlb.iter_mut() {
+        for e in table.iter_mut() {
+            e.read_tag = JIT_TLB_NO_PAGE;
+            e.write_tag = JIT_TLB_NO_PAGE;
+        }
+    }
+}
+
+/// page: the page number, canonical or with bits 63:48 of the address stripped. Doesn't compare the
+/// tags, as removing the entry of another page is harmless
+#[inline(always)]
+unsafe fn jit_tlb_invalidate_page(page: u64) {
+    let index = page as usize & (JIT_TLB_SIZE - 1);
+    jit_tlb[0][index].read_tag = JIT_TLB_NO_PAGE;
+    jit_tlb[0][index].write_tag = JIT_TLB_NO_PAGE;
+    jit_tlb[1][index].read_tag = JIT_TLB_NO_PAGE;
+    jit_tlb[1][index].write_tag = JIT_TLB_NO_PAGE;
+}
+
+/// entry: the valid TLB entry of addr's page, which allows reads at the current cpl
+#[inline(always)]
+unsafe fn jit_tlb_fill(addr: u64, entry: u64) {
+    let e = &mut jit_tlb[(*cpl == 3) as usize][(addr >> 12) as usize & (JIT_TLB_SIZE - 1)];
+    e.read_tag = addr & !0xFFF;
+    e.write_tag = if entry as i32 & (TLB_READONLY | TLB_HAS_CODE) == 0 {
+        addr & !0xFFF
+    }
+    else {
+        JIT_TLB_NO_PAGE
+    };
+    e.entry = entry & !0xFFF;
+}
+
 /// Remove the high TLB entry at idx, including its jitted code
 #[inline]
 pub unsafe fn tlb_high_evict(idx: usize) {
+    jit_tlb_invalidate_page(tlb_high_page[idx]);
     tlb_high_page[idx] = 0;
     tlb_high_entry[idx] = 0;
     if let Some(c) = tlb_code_high[idx].take() {
@@ -550,6 +613,7 @@ pub fn phys_of_tlb_entry(entry: u64, address: u64) -> u64 {
 pub unsafe fn tlb_put_entry(address: u64, tlb_entry: u64) {
     let address = canonicalize_address(address);
     let page = address >> 12;
+    jit_tlb_invalidate_page(page);
     if page < 0x10_0000 {
         tlb_data[page as usize] = tlb_entry as TlbEntry;
     }
@@ -568,6 +632,7 @@ pub unsafe fn tlb_put_entry(address: u64, tlb_entry: u64) {
 pub unsafe fn tlb_invalidate_page(address: u64) {
     let address = canonicalize_address(address);
     let page = address >> 12;
+    jit_tlb_invalidate_page(page);
     if page < 0x10_0000 {
         clear_tlb_code(page);
         tlb_data[page as usize] = 0;
@@ -585,6 +650,9 @@ pub unsafe fn tlb_invalidate_page(address: u64) {
 // silently survive flush/invalidate
 pub static mut valid_tlb_entries: [u64; 10000] = [0; 10000];
 pub static mut valid_tlb_entries_count: i32 = 0;
+/// The first entries of valid_tlb_entries that have been found to be global by clear_tlb, which
+/// doesn't need to look at them again: they are either still global or not in the TLB any more
+static mut valid_tlb_entries_global_count: i32 = 0;
 
 pub static mut in_jit: bool = false;
 
@@ -3320,6 +3388,8 @@ pub unsafe fn do_page_walk(
     if side_effects && tlb_pick_entry(addr) == 0 {
         if valid_tlb_entries_count == VALID_TLB_ENTRY_MAX {
             profiler::stat_increment(stat::TLB_FULL);
+            // also drop those that aren't in the tlb any more
+            valid_tlb_entries_global_count = 0;
             clear_tlb();
             // also clear global entries if tlb is almost full after clearing non-global pages
             if valid_tlb_entries_count > VALID_TLB_ENTRY_MAX * 3 / 4 {
@@ -3359,6 +3429,10 @@ pub unsafe fn do_page_walk(
         // from the fast path of memory accesses
         let tlb_entry = memory::tlb_host_base(high) ^ (page << 12) | info_bits as u64;
         dbg_assert!(high & 0xFFF == 0);
+        if info_bits & TLB_GLOBAL == 0 && tlb_pick_entry(addr) as i32 & TLB_GLOBAL != 0 {
+            // the page was global, but isn't any more
+            valid_tlb_entries_global_count = 0;
+        }
         tlb_put_entry(addr, tlb_entry);
 
         jit::update_tlb_code(page, Page::page_of(high));
@@ -3372,6 +3446,7 @@ pub unsafe fn full_clear_tlb() {
     profiler::stat_increment(stat::FULL_CLEAR_TLB);
     // clear tlb including global pages
     *last_virt_eip64 = -1;
+    jit_tlb_flush();
     for i in 0..valid_tlb_entries_count {
         let page = valid_tlb_entries[i as usize] as u64;
         if page < 0x10_0000 {
@@ -3386,6 +3461,7 @@ pub unsafe fn full_clear_tlb() {
         }
     }
     valid_tlb_entries_count = 0;
+    valid_tlb_entries_global_count = 0;
 
     if CHECK_TLB_INVARIANTS {
         #[allow(static_mut_refs)]
@@ -3400,8 +3476,9 @@ pub unsafe fn clear_tlb() {
     profiler::stat_increment(stat::CLEAR_TLB);
     // clear tlb excluding global pages
     *last_virt_eip64 = -1;
-    let mut global_page_offset = 0;
-    for i in 0..valid_tlb_entries_count {
+    jit_tlb_flush();
+    let mut global_page_offset = valid_tlb_entries_global_count;
+    for i in valid_tlb_entries_global_count..valid_tlb_entries_count {
         let page = valid_tlb_entries[i as usize] as u64;
         // only the flag bits, which live in the low half of the entry
         let entry = if page < 0x10_0000 {
@@ -3433,6 +3510,12 @@ pub unsafe fn clear_tlb() {
         }
     }
     valid_tlb_entries_count = global_page_offset;
+    valid_tlb_entries_global_count = global_page_offset;
+    #[cfg(debug_assertions)]
+    for i in 0..valid_tlb_entries_global_count {
+        let entry = tlb_pick_entry(valid_tlb_entries[i as usize] << 12) as i32;
+        dbg_assert!(entry == 0 || entry & TLB_GLOBAL != 0);
+    }
 
     if CHECK_TLB_INVARIANTS {
         #[allow(static_mut_refs)]
@@ -3841,10 +3924,30 @@ pub fn tlb_set_has_code_multiple(physical_pages: &HashSet<Page>, has_code: bool)
     check_tlb_invariants();
 }
 
+/// Every translation cached for compiled code has to match the tlb
+pub fn check_jit_tlb_invariants() {
+    #[allow(static_mut_refs)]
+    for (user, table) in unsafe { jit_tlb.iter().enumerate() } {
+        for e in table {
+            for (tag, forbidden) in [(e.read_tag, 0), (e.write_tag, TLB_READONLY | TLB_HAS_CODE)] {
+                if tag != JIT_TLB_NO_PAGE {
+                    let entry = unsafe { tlb_pick_entry_for_access(tag) };
+                    let forbidden =
+                        forbidden | TLB_IN_MAPPED_RANGE | if user == 1 { TLB_NO_USER } else { 0 };
+                    dbg_assert!(entry as i32 & (TLB_VALID | forbidden) == TLB_VALID);
+                    dbg_assert!(entry & !0xFFF == e.entry);
+                }
+            }
+        }
+    }
+}
+
 pub fn check_tlb_invariants() {
     if !CHECK_TLB_INVARIANTS {
         return;
     }
+
+    check_jit_tlb_invariants();
 
     for i in 0..unsafe { valid_tlb_entries_count } {
         let page = unsafe { valid_tlb_entries[i as usize] } as u64;
@@ -5693,11 +5796,10 @@ pub unsafe fn safe_write_slow_jit_impl(
 /// in an entry that is returned: entries of memory-mapped pages take the slow path.
 pub const JIT64_LOOKUP_FAULT: i32 = TLB_IN_MAPPED_RANGE;
 
-/// The out-of-line part of the 64-bit jit's memory accesses, called when an access misses the
-/// module's cached tlb entries (see jit64::gen_lookup). Results (returned directly, or stashed in
-/// jit_slow_path_entry under mem64):
-/// - the page's tlb entry, with TLB_VALID, if the access can be done inline. It may be cached and
-///   used for other accesses that its flags allow
+/// The out-of-line part of the 64-bit jit's memory accesses, called when an access misses jit_tlb
+/// (see jit64::gen_lookup). Results (returned directly, or stashed in jit_slow_path_entry under
+/// mem64):
+/// - the page's tlb entry, with TLB_VALID, if the access can be done inline
 /// - an entry without TLB_VALID, only for this access, if the slow path was needed (page
 ///   crossing, memory-mapped io, first access to a page, page with code)
 /// - JIT64_LOOKUP_FAULT, if an exception has to be delivered after leaving the module
@@ -5714,6 +5816,7 @@ unsafe fn jit64_lookup(
         | if *cpl == 3 { TLB_NO_USER } else { 0 }
         | if for_writing { TLB_READONLY | TLB_HAS_CODE } else { 0 };
     if entry as i32 & mask == TLB_VALID && (addr & 0xFFF) as i32 <= 0x1000 - bitsize / 8 {
+        jit_tlb_fill(addr, entry);
         return jit_slow_result(entry);
     }
     // the slow paths stash or return an entry with clear flag bits, or return 1

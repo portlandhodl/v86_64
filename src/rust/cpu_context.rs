@@ -9,6 +9,10 @@ use crate::state_flags::CachedStateFlags;
 pub struct CpuContext {
     /// physical address of the next instruction
     pub eip: u64,
+    /// physical address of the end of the page of the instruction. In 64-bit mode, instructions may
+    /// be decoded that turn out to cross it (see jit::jit_find_basic_blocks): the bytes beyond it
+    /// read as 0, as the next physical page is unrelated
+    pub page_end: u64,
     pub prefixes: u16,
     pub cs_offset: u32,
     pub state_flags: CachedStateFlags,
@@ -16,11 +20,11 @@ pub struct CpuContext {
 
 impl CpuContext {
     pub fn advance16(&mut self) {
-        dbg_assert!(self.eip & 0xFFF < 0xFFE);
+        dbg_assert!(self.is_64() || self.eip & 0xFFF < 0xFFE);
         self.eip += 2;
     }
     pub fn advance32(&mut self) {
-        dbg_assert!(self.eip & 0xFFF < 0xFFC);
+        dbg_assert!(self.is_64() || self.eip & 0xFFF < 0xFFC);
         self.eip += 4;
     }
     #[allow(unused)]
@@ -36,7 +40,15 @@ impl CpuContext {
         }
     }
 
+    #[inline]
+    fn crosses_page(&self, bytes: u64) -> bool { self.is_64() && self.eip + bytes > self.page_end }
+
     pub fn read_imm8(&mut self) -> u8 {
+        if self.is_64() {
+            let v = if self.crosses_page(1) { 0 } else { memory::read8(self.eip) as u8 };
+            self.eip += 1;
+            return v;
+        }
         dbg_assert!(self.eip & 0xFFF < 0xFFF);
         let v = memory::read8(self.eip) as u8;
         self.eip += 1;
@@ -44,20 +56,30 @@ impl CpuContext {
     }
     pub fn read_imm8s(&mut self) -> i8 { self.read_imm8() as i8 }
     pub fn read_imm16(&mut self) -> u16 {
+        if self.is_64() {
+            let v = if self.crosses_page(2) { 0 } else { memory::read16(self.eip) as u16 };
+            self.eip += 2;
+            return v;
+        }
         dbg_assert!(self.eip & 0xFFF < 0xFFE);
         let v = memory::read16(self.eip) as u16;
         self.eip += 2;
         v
     }
     pub fn read_imm32(&mut self) -> u32 {
+        if self.is_64() {
+            let v = if self.crosses_page(4) { 0 } else { memory::read32s(self.eip) as u32 };
+            self.eip += 4;
+            return v;
+        }
         dbg_assert!(self.eip & 0xFFF < 0xFFC);
         let v = memory::read32s(self.eip) as u32;
         self.eip += 4;
         v
     }
     pub fn read_imm64(&mut self) -> u64 {
-        dbg_assert!(self.eip & 0xFFF < 0xFF8);
-        let v = unsafe { memory::read64s(self.eip) } as u64;
+        dbg_assert!(self.is_64());
+        let v = if self.crosses_page(8) { 0 } else { unsafe { memory::read64s(self.eip) as u64 } };
         self.eip += 8;
         v
     }
