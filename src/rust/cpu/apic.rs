@@ -77,7 +77,7 @@ pub struct Apic {
     lvt_thermal_sensor: u32,
 }
 
-static APIC: Mutex<Apic> = Mutex::new(Apic {
+const APIC_RESET_STATE: Apic = Apic {
     apic_id: 0,
     timer_divider: 0,
     timer_divider_shift: 1,
@@ -101,9 +101,19 @@ static APIC: Mutex<Apic> = Mutex::new(Apic {
     local_destination: 0,
     error: 0,
     read_error: 0,
-});
+};
+
+static APIC: Mutex<Apic> = Mutex::new(APIC_RESET_STATE);
 
 pub fn get_apic() -> MutexGuard<'static, Apic> { APIC.try_lock().unwrap() }
+
+/// Reset by the machine: the previous guest's interrupts must not stay pending or in service, as
+/// they would block those of the next one
+#[no_mangle]
+pub fn reset_apic_and_ioapic() {
+    *get_apic() = APIC_RESET_STATE;
+    ioapic::reset();
+}
 
 #[no_mangle]
 pub fn get_apic_addr() -> u32 { &raw mut *get_apic() as u32 }

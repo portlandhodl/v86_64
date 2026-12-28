@@ -460,6 +460,7 @@ CPU.prototype.wasm_patch = function()
     };
 
     this.reset_cpu = get_import("reset_cpu");
+    this.reset_apic_and_ioapic = get_import("reset_apic_and_ioapic");
 
     this.getiopl = get_import("getiopl");
     this.get_eflags = get_import("get_eflags");
@@ -1165,6 +1166,7 @@ CPU.prototype.unpack_memory = function(bitmap, packed_memory)
 CPU.prototype.reboot_internal = function()
 {
     this.reset_cpu();
+    this.reset_apic_and_ioapic();
 
     this.fw_value = [];
 
