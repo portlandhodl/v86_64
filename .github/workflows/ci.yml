@@ -79,6 +79,8 @@ jobs:
           tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/pgwalk-m1-invlpg-largepage.flat
           tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/pgwalk-m2-pae-pse.flat
           tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/pgwalk-l3-cr3-pcd.flat
+          tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/pgwalk-jit-alias-jump.flat
+          tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/pgwalk-jit-alias-jcc.flat
 
       - name: Fetch namsmtests cache
         uses: actions/cache@v5
