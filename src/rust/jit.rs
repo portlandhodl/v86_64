@@ -2395,14 +2395,15 @@ fn jit_generate_module(
                             // second case branches unconditionally or falls through
 
                             if is_first {
-                                let condition = if case == Case::BranchNotTaken {
-                                    condition ^ 1
-                                }
-                                else {
-                                    condition
-                                };
                                 if state_flags.is_64() {
-                                    crate::jit64::gen_condition_fn_no_commit(ctx, condition);
+                                    let negate = (case == Case::BranchNotTaken) as u8;
+                                    crate::jit64::gen_condition_fn_no_commit(
+                                        ctx,
+                                        condition ^ negate,
+                                    );
+                                }
+                                else if case == Case::BranchNotTaken {
+                                    codegen::gen_condition_fn_negated(ctx, condition);
                                 }
                                 else {
                                     codegen::gen_condition_fn(ctx, condition);
