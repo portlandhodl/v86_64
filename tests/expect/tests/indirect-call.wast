@@ -156,7 +156,7 @@
                               (get_local $l1)
                               (i32.const 12))
                             (i32.const 2))))
-                      (i32.const 3977))
+                      (i32.const 3849))
                     (i32.const 1))
                   (i32.le_s
                     (i32.and
@@ -210,7 +210,7 @@
                               (get_local $l4)
                               (i32.const 12))
                             (i32.const 2))))
-                      (i32.const 4011))
+                      (i32.const 3883))
                     (i32.const 1))
                   (i32.le_s
                     (i32.and

@@ -308,6 +308,8 @@ pub const TLB_IN_MAPPED_RANGE: i32 = 1 << 3;
 pub const TLB_GLOBAL: i32 = 1 << 4;
 pub const TLB_HAS_CODE: i32 = 1 << 5;
 pub const TLB_NOT_EXECUTABLE: i32 = 1 << 6;
+/// Part of a 2 MiB or 4 MiB page, which is invalidated as a whole
+pub const TLB_LARGE: i32 = 1 << 7;
 pub const IVT_SIZE: u32 = 0x400;
 pub const CPU_EXCEPTION_DE: i32 = 0;
 pub const CPU_EXCEPTION_DB: i32 = 1;
@@ -716,6 +718,31 @@ pub unsafe fn tlb_invalidate_page(address: u64) {
             tlb_high_evict(idx);
         }
     }
+}
+
+/// Whether a part of a large page has been put into the TLB, by (hashed) 4 MiB region. Only reset
+/// by full_clear_tlb, so that page faults and invlpg rarely need to look for the other parts
+static mut tlb_large_regions: [bool; 0x1000] = [false; 0x1000];
+fn tlb_large_region_index(page: u64) -> usize {
+    let region = canonicalize_address(page << 12) >> 22;
+    (region ^ region >> 12) as usize & 0xFFF
+}
+
+/// Like tlb_invalidate_page, but if the page is part of a large page, invalidate all of it
+pub unsafe fn tlb_invalidate_page_or_large_page(address: u64) {
+    let address = canonicalize_address(address);
+    let page = address >> 12;
+    if tlb_large_regions[tlb_large_region_index(page)] {
+        let large_page_count = if *cr.offset(4) & CR4_PAE != 0 { 0x200 } else { 0x400 };
+        let start = page & !(large_page_count - 1);
+        for p in start..start + large_page_count {
+            if tlb_pick_entry(p << 12) as i32 & TLB_LARGE != 0 {
+                tlb_invalidate_page(p << 12);
+            }
+        }
+    }
+    tlb_invalidate_page(address);
+    *last_virt_eip64 = -1;
 }
 
 // TLB membership list: page numbers can be up to 36 bits (48-bit linear
@@ -3096,6 +3123,7 @@ pub unsafe fn do_page_walk(
 ) -> OrPageFault<u64> {
     let global;
     let mut allow_user = true;
+    let mut large = false;
     // accumulated write permission of all paging levels
     let mut allow_write = true;
     // accumulated NX permission of upper paging levels (long mode only)
@@ -3368,7 +3396,8 @@ pub unsafe fn do_page_walk(
             else {
                 (page_dir_entry as u32 & 0xFFC0_0000) as u64 | (addr & 0x3FF000)
             };
-            global = page_dir_entry as i32 & PAGE_TABLE_GLOBAL_MASK == PAGE_TABLE_GLOBAL_MASK
+            global = page_dir_entry as i32 & PAGE_TABLE_GLOBAL_MASK == PAGE_TABLE_GLOBAL_MASK;
+            large = true
         }
         else {
             let (page_table_addr, page_table_entry) = if pae {
@@ -3499,7 +3528,8 @@ pub unsafe fn do_page_walk(
         | if is_in_mapped_range { TLB_IN_MAPPED_RANGE } else { 0 }
         | if global && 0 != cr4 & CR4_PGE { TLB_GLOBAL } else { 0 }
         | if has_code { TLB_HAS_CODE } else { 0 }
-        | if nx_enabled && !allow_fetch { TLB_NOT_EXECUTABLE } else { 0 };
+        | if nx_enabled && !allow_fetch { TLB_NOT_EXECUTABLE } else { 0 }
+        | if large { TLB_LARGE } else { 0 };
 
     if side_effects {
         // bake in the host address (the addition with memory::mem8) to save an instruction
@@ -3509,6 +3539,9 @@ pub unsafe fn do_page_walk(
         if info_bits & TLB_GLOBAL == 0 && tlb_pick_entry(addr) as i32 & TLB_GLOBAL != 0 {
             // the page was global, but isn't any more
             valid_tlb_entries_global_count = 0;
+        }
+        if large {
+            tlb_large_regions[tlb_large_region_index(page)] = true;
         }
         tlb_put_entry(addr, tlb_entry);
 
@@ -3539,6 +3572,7 @@ pub unsafe fn full_clear_tlb() {
     }
     valid_tlb_entries_count = 0;
     valid_tlb_entries_global_count = 0;
+    tlb_large_regions = [false; 0x1000];
 
     if cfg!(debug_assertions) && CHECK_TLB_INVARIANTS {
         #[allow(static_mut_refs)]
@@ -3893,7 +3927,7 @@ pub unsafe fn trigger_pagefault_extended(
     *cr.offset(2) = addr as u32 as i32;
     *cr2_64 = addr;
     // invalidate tlb entry
-    tlb_invalidate_page(addr);
+    tlb_invalidate_page_or_large_page(addr);
     let error_code = (user as i32) << 2
         | (write as i32) << 1
         | present as i32
@@ -6895,10 +6929,7 @@ pub fn clear_tlb_code(page: u64) {
     }
 }
 
-pub unsafe fn invlpg(addr: u64) {
-    tlb_invalidate_page(addr);
-    *last_virt_eip64 = -1;
-}
+pub unsafe fn invlpg(addr: u64) { tlb_invalidate_page_or_large_page(addr); }
 
 #[no_mangle]
 pub unsafe fn update_eflags(new_flags: i32) {
@@ -7029,7 +7060,7 @@ unsafe fn trigger_pagefault_nx(addr: u64) {
     }
     *cr.offset(2) = addr as u32 as i32;
     *cr2_64 = addr;
-    tlb_invalidate_page(addr);
+    tlb_invalidate_page_or_large_page(addr);
     // user<<2 | write<<1 | present | instruction fetch
     let error_code = ((*cpl == 3) as i32) << 2 | 1 | 1 << 4;
     *instruction_pointer = *previous_ip;
