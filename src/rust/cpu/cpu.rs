@@ -3096,8 +3096,8 @@ pub unsafe fn do_page_walk(
 ) -> OrPageFault<u64> {
     let global;
     let mut allow_user = true;
-    // accumulated write permission of upper paging levels (long mode only)
-    let mut allow_write_upper = true;
+    // accumulated write permission of all paging levels
+    let mut allow_write = true;
     // accumulated NX permission of upper paging levels (long mode only)
     let mut allow_fetch = true;
     // CR2 receives the full linear address on #PF (real hardware stores the
@@ -3178,7 +3178,7 @@ pub unsafe fn do_page_walk(
                 return Err(());
             }
             allow_user &= pml4_entry & (PAGE_TABLE_USER_MASK as u64) != 0;
-            allow_write_upper &= pml4_entry & (PAGE_TABLE_RW_MASK as u64) != 0;
+            allow_write &= pml4_entry & (PAGE_TABLE_RW_MASK as u64) != 0;
             allow_fetch &= pml4_entry & 0x8000_0000_0000_0000u64 == 0;
             if side_effects && pml4_entry & (PAGE_TABLE_ACCESSED_MASK as u64) == 0 {
                 memory::write8(
@@ -3220,7 +3220,7 @@ pub unsafe fn do_page_walk(
                 return Err(());
             }
             allow_user &= pdpt_entry & (PAGE_TABLE_USER_MASK as u64) != 0;
-            allow_write_upper &= pdpt_entry & (PAGE_TABLE_RW_MASK as u64) != 0;
+            allow_write &= pdpt_entry & (PAGE_TABLE_RW_MASK as u64) != 0;
             allow_fetch &= pdpt_entry & 0x8000_0000_0000_0000u64 == 0;
             dbg_assert!(
                 pdpt_entry & (PAGE_TABLE_PSE_MASK as u64) == 0,
@@ -3306,8 +3306,7 @@ pub unsafe fn do_page_walk(
         }
 
         let kernel_write_override = !user && 0 == cr0 & CR0_WP;
-        let mut allow_write = page_dir_entry as i32 & PAGE_TABLE_RW_MASK != 0;
-        allow_write &= allow_write_upper;
+        allow_write &= page_dir_entry as i32 & PAGE_TABLE_RW_MASK != 0;
         allow_user &= page_dir_entry as i32 & PAGE_TABLE_USER_MASK != 0;
         allow_fetch &= page_dir_entry & 0x8000_0000_0000_0000u64 == 0;
 
@@ -3488,10 +3487,15 @@ pub unsafe fn do_page_walk(
         // address part)
         true
     };
+    // The kernel wrote to a page that is read-only for the user (cr0.wp=0): the entry can't allow
+    // both, so it doesn't allow user accesses. SMEP needs to know about user pages, so with SMEP
+    // the entry doesn't allow writes instead
+    let write_override = for_writing && allow_user && !allow_write;
+    let smep = cr4 & CR4_SMEP != 0;
     // nx_enabled computed at the top of this function
     let info_bits = TLB_VALID
-        | if for_writing { 0 } else { TLB_READONLY }
-        | if allow_user { 0 } else { TLB_NO_USER }
+        | if for_writing && !(write_override && smep) { 0 } else { TLB_READONLY }
+        | if allow_user && (!write_override || smep) { 0 } else { TLB_NO_USER }
         | if is_in_mapped_range { TLB_IN_MAPPED_RANGE } else { 0 }
         | if global && 0 != cr4 & CR4_PGE { TLB_GLOBAL } else { 0 }
         | if has_code { TLB_HAS_CODE } else { 0 }
