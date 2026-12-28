@@ -173,9 +173,8 @@ were both measured slower, because compile time dominates.
   The wrapper-count profile is in `tests/longmode/alpine-wrappers.mjs`
   (`jit64_print_profile`).
 - Inline flags for 8/16-bit operations (conditions on them still call out).
-- Code in the last 16 bytes of a page always runs interpreted.
-- A second data-TLB-cache entry, for blocks that alternate between the stack
-  and one data page.
+- Instructions that cross the end of a page run interpreted (called from the
+  compiled code). 32-bit code in the last 16 bytes of a page isn't compiled at all.
 - A paging-structure cache, to make TLB misses cheaper.
 - Release wasm size went from 2.3 to 2.95 MB because of the 2293 exported
   `jit64_*` wrappers. One dispatcher per wrapper signature would shrink it.
@@ -254,8 +253,11 @@ Nothing known hits these.
 - Deferred lazy flags keep last_op1/last_result in function-wide locals and
   commit at observation points: block ends, interpreter calls, and cold
   commits on memory slow paths.
-- The data TLB cache keeps the last validated page in two locals. It's
-  zeroed at interpreter calls, the only places where mappings can change.
+- Memory accesses check `cpu::jit_tlb` inline: a small direct-mapped copy of
+  the TLB, shared by all modules, with a table per privilege level and
+  separate tags for reads and writes. Anything that changes or removes a TLB
+  entry has to remove its copy (`jit_tlb_invalidate_page`, `jit_tlb_flush`;
+  checked by `check_jit_tlb_invariants`).
 - Switches: `set_jit_config(4, 1)` disables JIT64, `(5, n)` sets the hotness
   threshold (`JIT_THRESHOLD`), `(7, 0)` disables chaining
   (`JIT64_CHAINING=0`, `(10, 0)` for 32-bit chaining, `JIT32_CHAINING=0`),

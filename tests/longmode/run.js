@@ -195,6 +195,12 @@ const expected = [
     0x121416181A1C1E20n, // 160: a 16-byte operand whose second page faults
     0x1010101010101010n, // 161: ... or is mapped
     0xD8F43227n,         // 162: conditions after ucomisd
+    0x9E7C1ADA0CC7E080n, // 163: code around the end of a page
+    0x2468ACF9AFDEB27Bn, // 164: page fault in the second half of an instruction
+    0x1212121267n,       // 165: remapping a page that has been read and written
+    0x2E3C7C31F6n,       // 166: writing to code in a page that is also written as data
+    0x180824n,           // 167: read-modify-write across pages
+    0x602F2BB826CA32DCn, // 168: flags after a conditional jump to the next instruction
 ];
 
 const emulator = new V86({
