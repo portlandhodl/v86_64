@@ -54,6 +54,7 @@ const REGISTERS = {
     nmi_blocked: [433, 1],
     cr3_high: [440, 4],
     tss_base64: [456, 8],
+    apic_enabled: [548, 1],
     mxcsr: [824, 4],
     fpu_status_word: [1040, 2],
 };
@@ -72,7 +73,8 @@ async function test_registers()
     {
         const is_bool = name.startsWith("nmi_");
         register_bytes(emulator, name).forEach((_, i, bytes) => {
-            bytes[i] = is_bool ? 1 : value++ % 251 + 1;
+            // the apic is enabled in a new emulator, so test that it's disabled
+            bytes[i] = name === "apic_enabled" ? 0 : is_bool ? 1 : value++ % 251 + 1;
         });
     }
     const expected = Object.keys(REGISTERS).map(name => [name, Array.from(register_bytes(emulator, name))]);

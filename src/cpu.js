@@ -703,6 +703,7 @@ CPU.prototype.get_state = function()
         this.idtr_offset64, this.gdtr_offset64, this.sysenter_esp64, this.sysenter_eip64,
         this.misc_enable, this.nmi_state, this.cr3_high, this.tss_base64,
     ];
+    state[101] = this.apic_enabled[0];
 
     return state;
 };
@@ -834,6 +835,7 @@ CPU.prototype.set_state = function(state)
     this.pat.set(state[93] || [0x00070406, 0x00070406]);
     this.efer.fill(0);
     state[92] && this.efer.set(state[92]);
+    if(state[101] !== undefined) this.apic_enabled[0] = state[101];
 
     this.devices.virtio_9p && this.devices.virtio_9p.set_state(state[45]);
     state[46] && this.set_state_apic(state[46]);
