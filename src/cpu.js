@@ -251,6 +251,9 @@ export function CPU(bus, wm, stop_idling)
     this.fw_value = [];
     this.fw_pointer = 0;
     this.option_roms = [];
+    this.bzimage = null;
+    this.initrd = null;
+    this.cmdline = "";
 
     this.io = undefined;
 
@@ -397,7 +400,7 @@ CPU.prototype.read_blob = function(offset, length)
 
 CPU.prototype.clear_opstats = function()
 {
-    new Uint8Array(this.wasm_memory.buffer, 0x8000, 0x20000).fill(0);
+    this.wm.exports["clear_opstats"]();
     this.wm.exports["profiler_init"]();
 };
 
@@ -457,6 +460,7 @@ CPU.prototype.wasm_patch = function()
     };
 
     this.reset_cpu = get_import("reset_cpu");
+    this.reset_apic_and_ioapic = get_import("reset_apic_and_ioapic");
 
     this.getiopl = get_import("getiopl");
     this.get_eflags = get_import("get_eflags");
@@ -1162,6 +1166,7 @@ CPU.prototype.unpack_memory = function(bitmap, packed_memory)
 CPU.prototype.reboot_internal = function()
 {
     this.reset_cpu();
+    this.reset_apic_and_ioapic();
 
     this.fw_value = [];
 
@@ -1194,6 +1199,11 @@ CPU.prototype.reboot_internal = function()
     // triggered through this path — the machine does a full POST instead.
     // The APIC INIT path (request_cpu_init) is CPU-local and does preserve it.
     this.load_bios();
+
+    if(this.bzimage)
+    {
+        load_kernel(this.mem8, this.bzimage, this.initrd, this.cmdline);
+    }
 };
 
 CPU.prototype.reset_memory = function()
@@ -1330,7 +1340,11 @@ CPU.prototype.init = function(settings, device_bus)
 
     if(settings.bzimage)
     {
-        const option_rom = load_kernel(this.mem8, settings.bzimage, settings.initrd, settings.cmdline || "");
+        this.bzimage = settings.bzimage;
+        this.initrd = settings.initrd;
+        this.cmdline = settings.cmdline || "";
+
+        const option_rom = load_kernel(this.mem8, this.bzimage, this.initrd, this.cmdline);
 
         if(option_rom)
         {

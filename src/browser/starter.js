@@ -336,7 +336,7 @@ V86.prototype.continue_init = async function(emulator, options)
 
     // Enable unconditionally, so that state images don't miss hardware
     // TODO: Should be properly fixed in restore_state
-    settings.net_device = options.net_device || { type: "ne2k" };
+    settings.net_device = Object.assign({ type: "ne2k" }, options.net_device);
 
     const screen_options = options.screen || {};
     if(options.screen_container)
@@ -1251,7 +1251,7 @@ V86.prototype.screen_go_fullscreen = function()
     }
 
     // bracket notation because otherwise they get renamed by closure compiler
-    var fn = elem["requestFullScreen"] ||
+    var fn = elem["requestFullscreen"] ||
             elem["webkitRequestFullscreen"] ||
             elem["mozRequestFullScreen"] ||
             elem["msRequestFullScreen"];

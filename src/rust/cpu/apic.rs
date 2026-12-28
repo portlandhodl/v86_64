@@ -77,7 +77,7 @@ pub struct Apic {
     lvt_thermal_sensor: u32,
 }
 
-static APIC: Mutex<Apic> = Mutex::new(Apic {
+const APIC_RESET_STATE: Apic = Apic {
     apic_id: 0,
     timer_divider: 0,
     timer_divider_shift: 1,
@@ -101,9 +101,19 @@ static APIC: Mutex<Apic> = Mutex::new(Apic {
     local_destination: 0,
     error: 0,
     read_error: 0,
-});
+};
+
+static APIC: Mutex<Apic> = Mutex::new(APIC_RESET_STATE);
 
 pub fn get_apic() -> MutexGuard<'static, Apic> { APIC.try_lock().unwrap() }
+
+/// Reset by the machine: the previous guest's interrupts must not stay pending or in service, as
+/// they would block those of the next one
+#[no_mangle]
+pub fn reset_apic_and_ioapic() {
+    *get_apic() = APIC_RESET_STATE;
+    ioapic::reset();
+}
 
 #[no_mangle]
 pub fn get_apic_addr() -> u32 { &raw mut *get_apic() as u32 }
@@ -135,6 +145,17 @@ fn read32_internal(apic: &mut Apic, addr: u32) -> u32 {
                 dbg_log!("APIC read tpr");
             }
             apic.tpr
+        },
+
+        0xA0 => {
+            dbg_log!("APIC read ppr");
+            let isrv = highest_isr(apic).unwrap_or(0) as u32 & 0xF0;
+            if apic.tpr & 0xF0 >= isrv {
+                apic.tpr
+            }
+            else {
+                isrv
+            }
         },
 
         0xB0 => {
@@ -617,7 +638,7 @@ fn acknowledge_irq_internal(apic: &mut Apic) -> Option<u8> {
     };
 
     if let Some(highest_isr) = highest_isr(apic) {
-        if highest_isr >= highest_irr {
+        if highest_isr & 0xF0 >= highest_irr & 0xF0 {
             if APIC_LOG_VERBOSE {
                 dbg_log!("Higher isr, isr={:x} irr={:x}", highest_isr, highest_irr);
             }

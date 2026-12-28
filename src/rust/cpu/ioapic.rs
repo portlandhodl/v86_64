@@ -71,6 +71,16 @@ static IOAPIC: Mutex<Ioapic> = Mutex::new(Ioapic {
 
 fn get_ioapic() -> MutexGuard<'static, Ioapic> { IOAPIC.try_lock().unwrap() }
 
+pub fn reset() {
+    let mut ioapic = get_ioapic();
+    ioapic.ioredtbl_config = [IOAPIC_CONFIG_MASKED; IOAPIC_IRQ_COUNT];
+    ioapic.ioredtbl_destination = [0; IOAPIC_IRQ_COUNT];
+    ioapic.ioregsel = 0;
+    ioapic.ioapic_id = IOAPIC_ID;
+    // irq_value is the state of the lines, which belongs to the devices
+    ioapic.irr &= ioapic.irq_value;
+}
+
 #[no_mangle]
 pub fn get_ioapic_addr() -> u32 { &raw mut *get_ioapic() as u32 }
 

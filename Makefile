@@ -483,13 +483,15 @@ api-tests: build/v86-debug.wasm
 	./tests/api/state.js
 	./tests/api/state-fresh.js
 	./tests/api/reset.js
+	./tests/api/reset-apic.js
 	./tests/api/floppy.js
 	./tests/api/parallel.js
 	./tests/api/cdrom-insert-eject.js
 	./tests/api/iso9660.js
 	./tests/api/serial.js
+	./tests/api/serial-receive.js
 	./tests/api/reboot.js
-	#./tests/api/reboot-buildroot.js # https://github.com/copy/v86/issues/636
+	./tests/api/reboot-buildroot.js
 	./tests/api/pic.js
 
 all-tests: eslint kvm-unit-test qemutests qemutests-release jitpagingtests api-tests nasmtests nasmtests-force-jit fuzz-tests rust-test tests expect-tests
