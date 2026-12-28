@@ -100,6 +100,7 @@ export const
     REG_FS = 4,
     REG_GS = 5,
 
+    REG_TR = 6, // task register
     REG_LDTR = 7; // local descriptor table register
 
 export const

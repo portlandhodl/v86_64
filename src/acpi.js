@@ -38,6 +38,8 @@ export function ACPI(cpu)
 
     this.timer_last_value = 0;
     this.timer_imprecision_offset = 0;
+    // difference between the pm timer and v86.microtick(), in ms (after restoring a state)
+    this.timer_offset = 0;
 
     this.status = 1;
     this.pm1_status = 0;
@@ -158,7 +160,7 @@ ACPI.prototype.timer = function(now)
 
 ACPI.prototype.get_timer = function(now)
 {
-    const t = Math.round(now * (PMTIMER_FREQ_SECONDS / 1000));
+    const t = Math.round((now + this.timer_offset) * (PMTIMER_FREQ_SECONDS / 1000));
 
     // Due to the low precision of JavaScript's time functions we increment the
     // returned timer value every time it is read
@@ -204,6 +206,7 @@ ACPI.prototype.get_state = function()
     state[1] = this.pm1_status;
     state[2] = this.pm1_enable;
     state[3] = this.gpe;
+    state[4] = this.timer_offset;
     return state;
 };
 
@@ -213,4 +216,18 @@ ACPI.prototype.set_state = function(state)
     this.pm1_status = state[1];
     this.pm1_enable = state[2];
     this.gpe = state[3];
+    this.timer_offset = state[4] || 0;
+};
+
+/**
+ * Continue with the pm timer's value from when the state was saved (see CPU.shift_timers)
+ * @param {number} delta
+ * @param {number} now
+ */
+ACPI.prototype.shift_timers = function(delta, now)
+{
+    this.timer_offset -= delta;
+    this.timer_last_value = 0;
+    this.timer_imprecision_offset = 0;
+    this.last_timer = this.get_timer(now);
 };

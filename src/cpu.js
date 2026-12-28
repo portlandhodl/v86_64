@@ -7,7 +7,7 @@ import {
     FW_CFG_CUSTOM_START, FLAGS_DEFAULT,
     MMAP_BLOCK_BITS, MMAP_BLOCK_SIZE, MMAP_MAX, MAX_LOW_MEMORY_SIZE, HIGH_MEMORY_START, MAX_MEMORY_SIZE,
     REG_ESP, REG_EBP, REG_ESI, REG_EAX, REG_EBX, REG_ECX, REG_EDX, REG_EDI,
-    REG_CS, REG_DS, REG_ES, REG_FS, REG_GS, REG_SS, CR0_PG, CR4_PAE, REG_LDTR,
+    REG_CS, REG_DS, REG_ES, REG_FS, REG_GS, REG_SS, CR0_PG, CR4_PAE, REG_TR, REG_LDTR,
     FLAG_VM, FLAG_INTERRUPT, FLAG_CARRY, FLAG_ADJUST, FLAG_ZERO, FLAG_SIGN, FLAG_TRAP,
     FLAG_DIRECTION, FLAG_OVERFLOW, FLAG_PARITY,
 } from "./const.js";
@@ -36,6 +36,7 @@ import { VGAScreen } from "./vga.js";
 import { VirtioBalloon } from "./virtio_balloon.js";
 import { Virtio9p, Virtio9pHandler, Virtio9pProxy } from "../lib/9p.js";
 
+import { v86 } from "./main.js";
 import { load_kernel } from "./kernel.js";
 
 import {
@@ -227,6 +228,21 @@ export function CPU(bus, wm, stop_idling)
 
     this.reg_pdpte = view(Int32Array, memory, 968, 8);
     this.efer = view(Uint32Array, memory, 296, 2);
+
+    // 64-bit registers that have no other view here, as lo/hi pairs (see global_pointers.rs)
+    this.last_op1_64 = view(Uint32Array, memory, 280, 2);
+    this.last_result_64 = view(Uint32Array, memory, 288, 2);
+    // star, lstar, cstar, sfmask, fs_base, gs_base, kernel_gs_base
+    this.msrs64 = view(Uint32Array, memory, 304, 14);
+    this.cr2_64 = view(Uint32Array, memory, 384, 2);
+    this.idtr_offset64 = view(Uint32Array, memory, 392, 2);
+    this.gdtr_offset64 = view(Uint32Array, memory, 400, 2);
+    this.sysenter_esp64 = view(Uint32Array, memory, 408, 2);
+    this.sysenter_eip64 = view(Uint32Array, memory, 416, 2);
+    this.misc_enable = view(Uint32Array, memory, 424, 2);
+    this.nmi_state = view(Uint8Array, memory, 432, 2);
+    this.cr3_high = view(Uint32Array, memory, 440, 1);
+    this.tss_base64 = view(Uint32Array, memory, 456, 2);
     this.pat = view(Uint32Array, memory, 1288, 2);
 
     this.svga_dirty_bitmap_min_offset = view(Uint32Array, memory, 716, 1);
@@ -604,7 +620,9 @@ CPU.prototype.get_state = function()
     state[42] = this.reg_pdpte;
 
     this.store_current_tsc();
-    state[43] = this.current_tsc;
+    // copy: the timestamp counter and the host's time have to belong together
+    state[43] = new Uint32Array(this.current_tsc);
+    state[100] = v86.microtick();
 
     state[45] = this.devices.virtio_9p;
     state[46] = this.get_state_apic();
@@ -680,6 +698,12 @@ CPU.prototype.get_state = function()
     state[92] = this.efer;
     state[93] = this.pat;
     state[98] = this.devices.virtio_gpu;
+    state[99] = [
+        this.last_op1_64, this.last_result_64, this.msrs64, this.cr2_64,
+        this.idtr_offset64, this.gdtr_offset64, this.sysenter_esp64, this.sysenter_eip64,
+        this.misc_enable, this.nmi_state, this.cr3_high, this.tss_base64,
+    ];
+    state[101] = this.apic_enabled[0];
 
     return state;
 };
@@ -811,8 +835,7 @@ CPU.prototype.set_state = function(state)
     this.pat.set(state[93] || [0x00070406, 0x00070406]);
     this.efer.fill(0);
     state[92] && this.efer.set(state[92]);
-
-    this.set_tsc(state[43][0], state[43][1]);
+    if(state[101] !== undefined) this.apic_enabled[0] = state[101];
 
     this.devices.virtio_9p && this.devices.virtio_9p.set_state(state[45]);
     state[46] && this.set_state_apic(state[46]);
@@ -885,9 +908,36 @@ CPU.prototype.set_state = function(state)
     this.fpu_dp_selector[0] = state[74];
     this.fpu_opcode[0] = state[75];
 
-    if(state[86] !== undefined) this.last_result = state[86];
-    if(state[87] !== undefined) this.fpu_status_word = state[87];
-    if(state[88] !== undefined) this.mxcsr = state[88];
+    if(state[86] !== undefined) this.last_result.set(state[86]);
+    if(state[87] !== undefined) this.fpu_status_word.set(state[87]);
+    if(state[88] !== undefined) this.mxcsr.set(state[88]);
+
+    const registers64 = [
+        this.last_op1_64, this.last_result_64, this.msrs64, this.cr2_64,
+        this.idtr_offset64, this.gdtr_offset64, this.sysenter_esp64, this.sysenter_eip64,
+        this.misc_enable, this.nmi_state, this.cr3_high, this.tss_base64,
+    ];
+    if(state[99])
+    {
+        for(const [i, register] of registers64.entries())
+        {
+            register.set(state[99][i]);
+        }
+    }
+    else
+    {
+        // older state image: enough for 32-bit guests, whose addresses fit in the low halves
+        for(const register of registers64)
+        {
+            register.fill(0);
+        }
+        this.cr2_64[0] = this.cr[2];
+        this.idtr_offset64[0] = this.idtr_offset[0];
+        this.gdtr_offset64[0] = this.gdtr_offset[0];
+        this.sysenter_esp64[0] = this.sysenter_esp[0];
+        this.sysenter_eip64[0] = this.sysenter_eip[0];
+        this.tss_base64[0] = this.segment_offsets[REG_TR];
+    }
 
     const bitmap = new Bitmap(state[78].buffer);
     const packed_memory = state[77];
@@ -898,6 +948,32 @@ CPU.prototype.set_state = function(state)
     this.full_clear_tlb();
 
     this.jit_clear_cache();
+
+    // last, as this takes a while
+    this.set_tsc(state[43][0], state[43][1]);
+    if(state[100] !== undefined)
+    {
+        this.shift_timers(state[100]);
+    }
+};
+
+/**
+ * All timers are based on the host's time, which has moved on since the state was saved, or started
+ * again in a new process. Continue all of them where they were: a guest that compares two of them
+ * (for instance to calibrate one, or to detect unreliable ones) must not see a difference.
+ * @param {number} saved_now
+ */
+CPU.prototype.shift_timers = function(saved_now)
+{
+    const now = v86.microtick();
+    const delta = now - saved_now;
+
+    // timer_last_tick in apic.rs
+    new Float64Array(this.wasm_memory.buffer, this.get_apic_addr() + 6 * 4, 1)[0] += delta;
+
+    this.devices.pit && this.devices.pit.shift_timers(delta);
+    this.devices.rtc && this.devices.rtc.shift_timers(delta);
+    this.devices.acpi && this.devices.acpi.shift_timers(delta, now);
 };
 
 CPU.prototype.set_state_pic = function(state)
@@ -1042,19 +1118,43 @@ CPU.prototype.unpack_memory = function(bitmap, packed_memory)
 {
     this.check_mem_views();
 
-    this.zero_memory(0, this.memory_size[0]);
-
     const page_count = this.memory_size[0] / 0x1000;
     let packed_page = 0;
 
-    for(let page = 0; page < page_count; page++)
+    // Handle runs of pages at once
+    for(let page = 0; page < page_count;)
     {
-        if(bitmap.get(page))
+        const is_packed = bitmap.get(page);
+        const start = page;
+        do
+        {
+            page++;
+        }
+        while(page < page_count && bitmap.get(page) === is_packed);
+
+        if(is_packed)
         {
             const offset = packed_page * 0x1000;
-            const view = packed_memory.subarray(offset, offset + 0x1000);
-            this.mem8.set(view, page * 0x1000);
-            packed_page++;
+            packed_page += page - start;
+            this.mem8.set(packed_memory.subarray(offset, packed_page * 0x1000), start * 0x1000);
+        }
+        else
+        {
+            // Reading memory that has never been used is much cheaper than writing it, which makes
+            // the host allocate it
+            const CHUNK_PAGES = 0x100;
+            for(let chunk = start; chunk < page; chunk += CHUNK_PAGES)
+            {
+                const length = Math.min(CHUNK_PAGES, page - chunk) * 0x1000;
+                if(this.memory_is_unused && chunk * 0x1000 >= 0x100000)
+                {
+                    DEBUG && dbg_assert(this.is_memory_zeroed(chunk * 0x1000, length));
+                }
+                else if(!this.is_memory_zeroed(chunk * 0x1000, length))
+                {
+                    this.zero_memory(chunk * 0x1000, length);
+                }
+            }
         }
     }
 };
@@ -1200,6 +1300,10 @@ CPU.prototype.create_memory = function(size, minimum_size)
  */
 CPU.prototype.init = function(settings, device_bus)
 {
+    // Set while restoring the initial state: the guest hasn't run and only the bios has been loaded
+    // (below 1 MiB), so the rest of the memory is known to be zero
+    this.memory_is_unused = false;
+
     this.create_memory(
         settings.memory_size || 64 * 1024 * 1024,
         settings.initrd ? 64 * 1024 * 1024 : 1024 * 1024,

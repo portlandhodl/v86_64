@@ -104,6 +104,15 @@ PIT.prototype.set_state = function(state)
     this.counter_start_value = state[8];
 };
 
+/** @param {number} delta */
+PIT.prototype.shift_timers = function(delta)
+{
+    for(let i = 0; i < 3; i++)
+    {
+        this.counter_start_time[i] += delta;
+    }
+};
+
 PIT.prototype.timer = function(now, no_irq)
 {
     var time_to_next_interrupt = 100;

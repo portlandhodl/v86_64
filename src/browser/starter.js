@@ -723,7 +723,9 @@ V86.prototype.continue_init = async function(emulator, options)
 
         if(settings.initial_state)
         {
-            emulator.restore_state(settings.initial_state);
+            this.v86.cpu.memory_is_unused = !settings.bzimage && !settings.initrd && !settings.multiboot;
+            this.v86.restore_state(settings.initial_state);
+            this.v86.cpu.memory_is_unused = false;
 
             // The GC can't free settings, since it is referenced from
             // several closures. This isn't needed anymore, so we delete it
@@ -982,6 +984,29 @@ V86.prototype.restore_state = async function(state)
 V86.prototype.save_state = async function()
 {
     dbg_assert(arguments.length === 0);
+
+    // A read from an async disk image that is in progress would never complete in the restored
+    // guest. The guest might start another read while waiting for the first one, but not between
+    // the end of the last one and the continuation of this function.
+    const ide = this.v86.cpu.devices.ide;
+    const drives = [ide?.primary, ide?.secondary].flatMap(c => c ? [c.master, c.slave] : []).filter(Boolean);
+    const deadline = v86.microtick() + 10000;
+    while(drives.some(drive => drive.in_progress_io_ids.size))
+    {
+        const remaining = deadline - v86.microtick();
+        if(remaining <= 0)
+        {
+            console.warn("save_state: a disk read is still in progress and will be missing from the state");
+            break;
+        }
+        let timer;
+        await Promise.race([
+            Promise.all(drives.map(drive => drive.wait_until_io_idle())),
+            new Promise(resolve => { timer = setTimeout(resolve, remaining); }),
+        ]);
+        clearTimeout(timer);
+    }
+
     return this.v86.save_state();
 };
 

@@ -10,6 +10,9 @@ const STATE_INDEX_TOTAL_LEN = 2;
 const STATE_INDEX_INFO_LEN = 3;
 const STATE_INFO_BLOCK_START = 16;
 
+// index of the packed memory in CPU.get_state
+const STATE_PACKED_MEMORY = 77;
+
 const ZSTD_MAGIC = 0xFD2FB528;
 
 /** @constructor */
@@ -125,6 +128,11 @@ function restore_buffers(obj, buffers)
     }
 
     const buffer = buffers[obj["buffer_id"]];
+    if(buffer instanceof Uint8Array)
+    {
+        dbg_assert(constructor === Uint8Array);
+        return buffer;
+    }
     return new constructor(buffer);
 }
 
@@ -321,8 +329,16 @@ export function restore_state(cpu, state)
         let buffer_block_start = STATE_INFO_BLOCK_START + info_block_len;
         buffer_block_start = buffer_block_start + 3 & ~3;
 
-        const buffers = buffer_infos.map(buffer_info => {
+        // The guest's memory is copied by set_state, so avoid another copy of it here. The other
+        // buffers might be kept (and modified) by devices.
+        const memory_buffer_id = state_object[STATE_PACKED_MEMORY]?.["buffer_id"];
+
+        const buffers = buffer_infos.map((buffer_info, id) => {
             const offset = buffer_block_start + buffer_info.offset;
+            if(id === memory_buffer_id)
+            {
+                return state.subarray(offset, offset + buffer_info.length);
+            }
             return state.buffer.slice(offset, offset + buffer_info.length);
         });
 
