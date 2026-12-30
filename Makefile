@@ -514,6 +514,7 @@ api-tests: build/v86-debug.wasm
 	./tests/api/clean-shutdown.js
 	./tests/api/state.js
 	./tests/api/state-fresh.js
+	./tests/api/state-zstd.js
 	./tests/api/reset.js
 	./tests/api/reset-apic.js
 	./tests/api/floppy.js
