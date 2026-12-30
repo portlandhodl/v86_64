@@ -49,7 +49,7 @@ const emulator = new V86({
 if(process.env.JIT_MAX_PAGES)
 {
     emulator.bus.register("emulator-started", () => {
-        emulator.v86.cpu.wm.exports["set_jit_config"](1, +process.env.JIT_MAX_PAGES);
+        emulator.v86.cpu.wm.exports["set_jit_config"](11, +process.env.JIT_MAX_PAGES);
     });
 }
 

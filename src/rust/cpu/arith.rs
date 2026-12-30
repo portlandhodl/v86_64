@@ -530,6 +530,7 @@ pub unsafe fn or64(x: u64, y: u64) -> u64 { logic64(x | y) }
 pub unsafe fn xor64(x: u64, y: u64) -> u64 { logic64(x ^ y) }
 pub unsafe fn test64(x: u64, y: u64) { and64(x, y); }
 
+#[inline(never)]
 pub unsafe fn mul64(source_operand: u64) {
     let result = (source_operand as u128) * (read_reg64(EAX) as u128);
     let result_low = result as u64;
@@ -546,6 +547,7 @@ pub unsafe fn mul64(source_operand: u64) {
     }
     *flags_changed = FLAGS_ALL & !1 & !FLAG_OVERFLOW;
 }
+#[inline(never)]
 pub unsafe fn imul64(source_operand: u64) {
     let result = (read_reg64(EAX) as i64 as i128) * (source_operand as i64 as i128);
     let result_low = result as u64;
@@ -562,6 +564,7 @@ pub unsafe fn imul64(source_operand: u64) {
     }
     *flags_changed = FLAGS_ALL & !1 & !FLAG_OVERFLOW;
 }
+#[inline(never)]
 pub unsafe fn imul_reg64(operand1: u64, operand2: u64) -> u64 {
     let result = (operand1 as i64 as i128) * (operand2 as i64 as i128);
     let result_low = result as u64;

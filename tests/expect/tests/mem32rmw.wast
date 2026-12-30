@@ -97,7 +97,7 @@
                   (tee_local $l2
                     (call $e.safe_read_write32s_slow_jit
                       (get_local $l1)
-                      (i32.const 58916864)))
+                      (i32.const 131006464)))
                   (i32.const 1))))
             (set_local $l4
               (i32.load align=1
@@ -163,7 +163,7 @@
                     (call $e.safe_write32_slow_jit
                       (get_local $l1)
                       (get_local $l4)
-                      (i32.const 58916864))
+                      (i32.const 131006464))
                     (i32.const 1))
                   (then
                     (call $e.bug_gen_safe_read_write_page_fault

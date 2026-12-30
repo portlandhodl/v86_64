@@ -10,6 +10,17 @@ import x86_table from "./x86_table.js";
 import * as rust_ast from "./rust_ast.js";
 import { hex, get_switch_value, get_switch_exist, finalize_table_rust, OPCODE_MAPS, group_by_opcode_map, map_name_part } from "./util.js";
 
+// The opcodes (0-255) as a bitmap of eight 32-bit words
+function opcode_bitmap(opcodes)
+{
+    const words = new Uint32Array(8);
+    for(const opcode of opcodes)
+    {
+        words[+opcode >> 5] |= 1 << (+opcode & 31);
+    }
+    return Array.from(words, word => `0x${hex(word, 8)}`);
+}
+
 const __dirname = url.fileURLToPath(new URL(".", import.meta.url));
 const OUT_DIR = path.join(__dirname, "..", "src/rust/gen/");
 
@@ -458,7 +469,13 @@ function gen_table()
 
             // only used for the one-byte and 0F maps
             ...(map === "" || map === "0f" ?
-                [`pub fn is_default_64_operand_size(opcode: u32) -> bool { matches!(opcode, ${d64_opcodes.join(" | ")}) }`] : []),
+                [
+                    "#[inline(always)]",
+                    "pub fn is_default_64_operand_size(opcode: u32) -> bool {",
+                    `const BITMAP: [u32; 8] = [${opcode_bitmap(d64_opcodes).join(", ")}];`,
+                    "opcode < 0x100 && BITMAP[(opcode >> 5) as usize] >> (opcode & 31) & 1 != 0",
+                    "}",
+                ] : []),
 
             "pub unsafe fn run(opcode: u32) {",
             gen_cases(by_opcode),

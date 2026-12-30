@@ -1485,6 +1485,7 @@ pub unsafe fn instr32_CB() {
     dbg_assert!(*is_32 || *is_64 || get_real_eip() < 0x10000);
 }
 #[no_mangle]
+#[inline(never)]
 pub unsafe fn instr_CC() {
     // INT3
     // TODO: inhibit iopl checks
@@ -1492,11 +1493,13 @@ pub unsafe fn instr_CC() {
     call_interrupt_vector(3, true, None);
 }
 #[no_mangle]
+#[inline(never)]
 pub unsafe fn instr_CD(imm8: i32) {
     // INT
     call_interrupt_vector(imm8, true, None);
 }
 #[no_mangle]
+#[inline(never)]
 pub unsafe fn instr_CE() {
     // INTO
     dbg_log!("INTO");

@@ -137,7 +137,7 @@ export const FW_CFG_SIGNATURE_QEMU = 0x554D4551;
 
 
 // See same constant in jit.rs
-export const WASM_TABLE_SIZE = 900;
+export const WASM_TABLE_SIZE = 2000;
 
 export const WASM_TABLE_OFFSET = 1024;
 
