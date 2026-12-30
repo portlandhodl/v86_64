@@ -207,6 +207,7 @@ const expected = [
     0x1582978n,          // 171: remapping a page between two such accesses, flags that are live in a loop
     0x1A1B12B7A4BE0759n, // 172: write to a read-only page after reads, base register changed by an instruction
     0x602808286080n,     // 173: enter with nesting
+    0x0302050001040500n, // 174: loopne and loope
 ];
 
 const emulator = new V86({

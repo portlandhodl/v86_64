@@ -2425,6 +2425,27 @@ t172_loop2:
     t173_add rsp
     mov rsp, r11
     mov [r15 + 173*8], rax
+
+    ; ======== test 174: loopne and loope, ended by the zero flag or by rcx: number of iterations
+    ; and rcx of each, a byte each ========
+    xor eax, eax
+%macro t174_loop 4                   ; instruction, count, operands of cmp
+    mov ecx, %2
+    xor edx, edx
+%%loop:
+    inc edx
+    cmp %3, %4
+    %1 %%loop
+    shl rax, 8
+    add rax, rdx
+    shl rax, 8
+    add rax, rcx
+%endmacro
+    t174_loop loopne, 5, edx, 3      ; 3, 2
+    t174_loop loopne, 5, edx, 9      ; 5, 0
+    t174_loop loope, 5, edx, 9       ; 1, 4
+    t174_loop loope, 5, edx, edx     ; 5, 0
+    mov [r15 + 174*8], rax
     jmp t170_done
 
 t170_pf:
