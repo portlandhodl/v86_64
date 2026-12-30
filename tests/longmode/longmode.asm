@@ -2403,6 +2403,28 @@ t172_loop2:
     mov cr0, rax
     mov rax, [rel t170_idt]
     mov [abs 0x6000 + 14*16], rax
+
+    ; ======== test 173: enter with nesting: rsp, rbp and the frame pointers relative to the
+    ; original rsp, a byte each ========
+    mov r11, rsp
+    enter 16, 1
+    enter 32, 2
+    enter 8, 3
+    xor eax, eax
+%macro t173_add 1
+    mov rcx, r11
+    sub rcx, %1
+    shl rax, 8
+    add rax, rcx
+%endmacro
+    t173_add [rbp - 24]
+    t173_add [rbp - 16]
+    t173_add [rbp - 8]
+    t173_add [rbp]
+    t173_add rbp
+    t173_add rsp
+    mov rsp, r11
+    mov [r15 + 173*8], rax
     jmp t170_done
 
 t170_pf:

@@ -978,20 +978,29 @@ pub unsafe fn instr64_C7_0_mem(addr: u64, imm: i32) {
 }
 pub unsafe fn instr64_C7_0_reg(r1: i32, imm: i32) { write_reg64(r1, imm as i64 as u64); }
 pub unsafe fn instr64_C8(size: i32, nesting: i32) {
-    let nesting = nesting & 31;
-    return_on_pagefault!(push64(read_reg64(EBP)));
-    let frame_temp = read_reg64(ESP);
+    // enter
+    let nesting = (nesting & 31) as u64;
+    let rbp = read_reg64(EBP);
+    let frame_temp = read_reg64(ESP).wrapping_sub(8);
+    let end = frame_temp.wrapping_sub(8 * nesting);
+    return_on_pagefault!(writable_or_pagefault(end, 8 * (nesting as i32 + 1)));
+    if nesting > 1 {
+        // the frame pointers of the outer levels
+        return_on_pagefault!(readable_or_pagefault(
+            rbp.wrapping_sub(8 * (nesting - 1)),
+            8 * (nesting as i32 - 1)
+        ));
+    }
+    safe_write64(frame_temp, rbp).unwrap();
     if nesting > 0 {
-        let mut tmp_ebp = frame_temp;
-        for _ in 1..nesting {
-            tmp_ebp = tmp_ebp.wrapping_sub(8);
-            let v = return_on_pagefault!(safe_read64s(tmp_ebp));
-            return_on_pagefault!(push64(v));
+        for i in 1..nesting {
+            let v = safe_read64s(rbp.wrapping_sub(8 * i)).unwrap();
+            safe_write64(frame_temp.wrapping_sub(8 * i), v).unwrap();
         }
-        return_on_pagefault!(push64(frame_temp));
+        safe_write64(end, frame_temp).unwrap();
     }
     write_reg64(EBP, frame_temp);
-    write_reg64(ESP, frame_temp.wrapping_sub(size as u64));
+    write_reg64(ESP, end.wrapping_sub(size as u64));
 }
 pub unsafe fn instr64_C9() {
     let rbp = read_reg64(EBP);

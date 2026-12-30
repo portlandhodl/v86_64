@@ -206,6 +206,7 @@ const expected = [
     0xF14C70CD32E043B5n, // 170: page faults in a series of accesses with the same base register
     0x1582978n,          // 171: remapping a page between two such accesses, flags that are live in a loop
     0x1A1B12B7A4BE0759n, // 172: write to a read-only page after reads, base register changed by an instruction
+    0x602808286080n,     // 173: enter with nesting
 ];
 
 const emulator = new V86({
