@@ -16,7 +16,7 @@ use crate::jit;
 use crate::jit::is_near_end_of_page;
 use crate::opstats;
 use crate::page::Page;
-use crate::paging::OrPageFault;
+use crate::paging::{from_register, to_register, OrPageFault};
 use crate::prefix;
 use crate::profiler;
 use crate::profiler::stat;
@@ -329,7 +329,8 @@ pub const CPU_EXCEPTION_MC: i32 = 18;
 pub const CPU_EXCEPTION_XM: i32 = 19;
 pub const CPU_EXCEPTION_VE: i32 = 20;
 
-pub const CHECK_TLB_INVARIANTS: bool = false;
+/// Only in debug builds, see set_jit_config
+pub static mut CHECK_TLB_INVARIANTS: bool = false;
 
 pub const DEBUG: bool = cfg!(debug_assertions);
 
@@ -415,8 +416,9 @@ pub unsafe fn code_alloc() -> ptr::NonNull<Code> {
     code_free_list.pop().unwrap()
 }
 
-/// Return a Code to the free list (the memory is not deallocated)
-pub unsafe fn code_free(c: ptr::NonNull<Code>) {
+/// Return the Code of a virtual page to the free list (the memory is not deallocated)
+pub unsafe fn code_free(c: ptr::NonNull<Code>, page: u64) {
+    jit_jump_cache_flush(page);
     #[allow(static_mut_refs)]
     code_free_list.push(c)
 }
@@ -500,14 +502,85 @@ unsafe fn jit_tlb_fill(addr: u64, entry: u64) {
     e.entry = entry & !0xFFF;
 }
 
+// Entry points of 64-bit modules by instruction pointer, used by the exit code of 64-bit modules
+// (jit64::gen_chain_to_next_module) to find the next module: a small direct-mapped cache of the
+// Codes in tlb_code and tlb_code_high.
+//
+// Whenever a Code is freed or changed, all entries have to be removed (jit_jump_cache_flush).
+#[repr(C, align(16))]
+#[derive(Copy, Clone)]
+pub struct JitJumpCacheEntry {
+    pub eip: u64,
+    /// The state flags and jit_jump_cache_generation this entry is valid for (jit_jump_cache_key)
+    pub key: u32,
+    /// wasm_table_index << 16 | initial_state
+    pub target: u32,
+}
+pub const JIT_JUMP_CACHE_SIZE: usize = 4096;
+/// Higher bits of the instruction pointer are mixed into the index by xoring it shifted by this
+pub const JIT_JUMP_CACHE_HASH_SHIFT: u32 = 11;
+// zeroed entries are never used: the state flags in the key of a 64-bit module aren't 0
+pub static mut jit_jump_cache: [JitJumpCacheEntry; JIT_JUMP_CACHE_SIZE] = [JitJumpCacheEntry {
+    eip: 0,
+    key: 0,
+    target: 0,
+}; JIT_JUMP_CACHE_SIZE];
+/// For the lower and the upper half of the address space, so that switching between processes
+/// doesn't remove the entries of the kernel. The low 8 bits are 0
+pub static mut jit_jump_cache_generation: [u32; 2] = [0; 2];
+
+/// Remove the entries of all pages in the same half of the address space.
+/// page: the page number, canonical or with bits 63:48 of the address stripped
+#[inline]
+pub unsafe fn jit_jump_cache_flush(page: u64) {
+    let generation = &raw mut jit_jump_cache_generation[(page >> 35 & 1) as usize];
+    *generation = (*generation).wrapping_add(0x100);
+    if *generation == 0 {
+        // wrapped around, so older entries could become valid again
+        #[allow(static_mut_refs)]
+        jit_jump_cache.fill(JitJumpCacheEntry {
+            eip: 0,
+            key: 0,
+            target: 0,
+        });
+    }
+}
+
+/// Called by the exit code of 64-bit modules if eip isn't in jit_jump_cache: returns
+/// wasm_table_index << 16 | initial_state of the 64-bit module to continue with (and caches it), or
+/// -1 if there is none. key: the current state flags and generation
+#[no_mangle]
+pub unsafe fn jit64_find_entry(eip: u64, key: u32) -> i32 {
+    dbg_assert!(key == jit_jump_cache_generation[(eip >> 63) as usize] | (*state_flags).to_u32());
+    // The cpu mode may have changed to compatibility mode inside of the module, whose modules
+    // have another signature
+    if !(*state_flags).is_64() || !is_canonical_address(eip) {
+        return -1;
+    }
+    let c = match tlb_code_get(canonicalize_address(eip) >> 12) {
+        None => return -1,
+        Some(c) => c,
+    };
+    let c = c.as_ref();
+    let state = c.state_table[eip as usize & 0xFFF];
+    if c.state_flags != *state_flags || state == u16::MAX {
+        return -1;
+    }
+    let target = (c.wasm_table_index.to_u16() as u32) << 16 | state as u32;
+    let index = (eip ^ eip >> JIT_JUMP_CACHE_HASH_SHIFT) as usize & (JIT_JUMP_CACHE_SIZE - 1);
+    jit_jump_cache[index] = JitJumpCacheEntry { eip, key, target };
+    target as i32
+}
+
 /// Remove the high TLB entry at idx, including its jitted code
 #[inline]
 pub unsafe fn tlb_high_evict(idx: usize) {
-    jit_tlb_invalidate_page(tlb_high_page[idx]);
+    let page = tlb_high_page[idx];
+    jit_tlb_invalidate_page(page);
     tlb_high_page[idx] = 0;
     tlb_high_entry[idx] = 0;
     if let Some(c) = tlb_code_high[idx].take() {
-        code_free(c);
+        code_free(c, page);
     }
 }
 
@@ -3463,7 +3536,7 @@ pub unsafe fn full_clear_tlb() {
     valid_tlb_entries_count = 0;
     valid_tlb_entries_global_count = 0;
 
-    if CHECK_TLB_INVARIANTS {
+    if cfg!(debug_assertions) && CHECK_TLB_INVARIANTS {
         #[allow(static_mut_refs)]
         for &entry in tlb_data.iter() {
             dbg_assert!(entry == 0);
@@ -3517,7 +3590,7 @@ pub unsafe fn clear_tlb() {
         dbg_assert!(entry == 0 || entry & TLB_GLOBAL != 0);
     }
 
-    if CHECK_TLB_INVARIANTS {
+    if cfg!(debug_assertions) && CHECK_TLB_INVARIANTS {
         #[allow(static_mut_refs)]
         for &entry in tlb_data.iter() {
             dbg_assert!(entry == 0 || 0 != entry as u64 as u32 & TLB_GLOBAL as u32);
@@ -3891,8 +3964,6 @@ pub fn tlb_set_has_code(physical_page: Page, has_code: bool) {
             }
         }
     }
-
-    check_tlb_invariants();
 }
 pub fn tlb_set_has_code_multiple(physical_pages: &HashSet<Page>, has_code: bool) {
     let physical_pages: Vec<Page> = physical_pages.into_iter().copied().collect();
@@ -3920,8 +3991,6 @@ pub fn tlb_set_has_code_multiple(physical_pages: &HashSet<Page>, has_code: bool)
             }
         }
     }
-
-    check_tlb_invariants();
 }
 
 /// Every translation cached for compiled code has to match the tlb
@@ -3942,12 +4011,29 @@ pub fn check_jit_tlb_invariants() {
     }
 }
 
+/// Every entry point cached for compiled code has to match the code of its page
+pub fn check_jit_jump_cache_invariants() {
+    #[allow(static_mut_refs)]
+    for e in unsafe { jit_jump_cache.iter() } {
+        let generation = unsafe { jit_jump_cache_generation[(e.eip >> 63) as usize] };
+        if e.key != 0 && e.key & !0xFF == generation {
+            let c = unsafe { tlb_code_get(canonicalize_address(e.eip) >> 12) };
+            dbg_assert!(c.is_some());
+            let c = unsafe { c.unwrap().as_ref() };
+            dbg_assert!(c.state_flags.to_u32() == e.key & 0xFF);
+            dbg_assert!(c.wasm_table_index.to_u16() as u32 == e.target >> 16);
+            dbg_assert!(c.state_table[e.eip as usize & 0xFFF] as u32 == e.target & 0xFFFF);
+        }
+    }
+}
+
 pub fn check_tlb_invariants() {
-    if !CHECK_TLB_INVARIANTS {
+    if !cfg!(debug_assertions) || unsafe { !CHECK_TLB_INVARIANTS } {
         return;
     }
 
     check_jit_tlb_invariants();
+    check_jit_jump_cache_invariants();
 
     for i in 0..unsafe { valid_tlb_entries_count } {
         let page = unsafe { valid_tlb_entries[i as usize] } as u64;
@@ -3971,12 +4057,19 @@ pub fn check_tlb_invariants() {
 
 pub const DISABLE_EIP_TRANSLATION_OPTIMISATION: bool = false;
 
-#[inline]
+#[inline(always)]
 pub unsafe fn read_imm8() -> OrPageFault<i32> {
+    #[cold]
+    #[inline(never)]
+    unsafe fn update(eip: u64) -> OrPageFault<()> {
+        *eip_phys64 = translate_address_read(eip)? ^ eip;
+        *last_virt_eip64 = (eip & !0xFFF) as i64;
+        Ok(())
+    }
+
     let eip = *instruction_pointer;
     if DISABLE_EIP_TRANSLATION_OPTIMISATION || 0 != eip & !0xFFF ^ *last_virt_eip64 as u64 {
-        *eip_phys64 = translate_address_read(eip)? ^ eip;
-        *last_virt_eip64 = (eip & !0xFFF) as i64
+        update(eip)?;
     }
     dbg_assert!(!memory::in_mapped_range(*eip_phys64 ^ eip));
     let data8 = memory::read8_no_mmap_check(*eip_phys64 ^ eip);
@@ -3984,18 +4077,26 @@ pub unsafe fn read_imm8() -> OrPageFault<i32> {
     return Ok(data8);
 }
 
-#[inline]
+#[inline(always)]
 pub unsafe fn read_imm8s() -> OrPageFault<i32> { return Ok(read_imm8()? << 24 >> 24); }
 
-#[inline]
+#[inline(always)]
 pub unsafe fn read_imm16() -> OrPageFault<i32> {
+    #[cold]
+    #[inline(never)]
+    unsafe fn read_slow() -> i32 {
+        #[inline(always)]
+        unsafe fn read() -> OrPageFault<i32> { Ok(read_imm8()? | read_imm8()? << 8) }
+        to_register(read())
+    }
+
     // Two checks in one comparison:
     // 1. Did the high bits of eip change
     // or 2. Are the low 12 bits of eip 0xFFF (and this read crosses a page boundary)
     if DISABLE_EIP_TRANSLATION_OPTIMISATION
         || (*instruction_pointer ^ *last_virt_eip64 as u64) > 0xFFE
     {
-        return Ok(read_imm8()? | read_imm8()? << 8);
+        return from_register(read_slow());
     }
     else {
         let data16 = memory::read16(*eip_phys64 ^ *instruction_pointer);
@@ -4004,13 +4105,21 @@ pub unsafe fn read_imm16() -> OrPageFault<i32> {
     };
 }
 
-#[inline]
+#[inline(always)]
 pub unsafe fn read_imm32s() -> OrPageFault<i32> {
+    #[cold]
+    #[inline(never)]
+    unsafe fn read_slow() -> i32 {
+        #[inline(always)]
+        unsafe fn read() -> OrPageFault<i32> { Ok(read_imm16()? | read_imm16()? << 16) }
+        to_register(read())
+    }
+
     // Analogue to the above comment
     if DISABLE_EIP_TRANSLATION_OPTIMISATION
         || (*instruction_pointer ^ *last_virt_eip64 as u64) > 0xFFC
     {
-        return Ok(read_imm16()? | read_imm16()? << 16);
+        return from_register(read_slow());
     }
     else {
         let data32 = memory::read32s(*eip_phys64 ^ *instruction_pointer);
@@ -4019,8 +4128,15 @@ pub unsafe fn read_imm32s() -> OrPageFault<i32> {
     };
 }
 
-#[inline]
+#[inline(always)]
 pub unsafe fn read_imm64s() -> OrPageFault<u64> {
+    #[inline(never)]
+    unsafe fn read() -> u64 { to_register(read_imm64s_inner()) }
+    from_register(read())
+}
+
+#[inline(always)]
+unsafe fn read_imm64s_inner() -> OrPageFault<u64> {
     let low = read_imm32s()? as u32 as u64;
     let high = read_imm32s()? as u32 as u64;
     Ok(low | high << 32)
@@ -4645,8 +4761,17 @@ pub unsafe fn get_seg_prefix_ss(offset: u64) -> OrPageFault<u64> {
 
 // imm_len: number of immediate bytes following modrm/sib/disp, needed for
 // RIP-relative addressing in 64-bit mode (ignored in 16/32-bit modes)
-#[inline]
+#[inline(always)]
 pub unsafe fn modrm_resolve(modrm_byte: i32, imm_len: i32) -> OrPageFault<u64> {
+    #[inline(never)]
+    unsafe fn resolve(modrm_byte: i32, imm_len: i32) -> u64 {
+        to_register(modrm_resolve_inner(modrm_byte, imm_len))
+    }
+    from_register(resolve(modrm_byte, imm_len))
+}
+
+#[inline(always)]
+unsafe fn modrm_resolve_inner(modrm_byte: i32, imm_len: i32) -> OrPageFault<u64> {
     if *is_64 {
         if *prefixes & prefix::PREFIX_MASK_ADDRSIZE != 0 {
             // 0x67: 32-bit addressing in 64-bit mode
@@ -4865,12 +4990,19 @@ pub unsafe fn cycle_internal() {
     };
 }
 
-#[inline]
+#[inline(always)]
 pub unsafe fn get_phys_eip() -> OrPageFault<u64> {
+    #[cold]
+    #[inline(never)]
+    unsafe fn update(eip: u64) -> OrPageFault<()> {
+        *eip_phys64 = translate_address_read_code(eip)? ^ eip;
+        *last_virt_eip64 = (eip & !0xFFF) as i64;
+        Ok(())
+    }
+
     let eip = *instruction_pointer;
     if 0 != eip & !0xFFF ^ *last_virt_eip64 as u64 {
-        *eip_phys64 = translate_address_read_code(eip)? ^ eip;
-        *last_virt_eip64 = (eip & !0xFFF) as i64
+        update(eip)?;
     }
     let phys_addr = *eip_phys64 ^ eip;
     dbg_assert!(!memory::in_mapped_range(phys_addr));
@@ -5012,7 +5144,28 @@ unsafe fn jit_run_interpreted(mut phys_addr: u64) {
         if *is_64 && opcode & 0xF0 == 0x40 {
             // REX prefix
             *prefixes = prefix::PREFIX_REX_PRESENT | ((opcode as u16 & 0xF) << 8);
-            run_prefix_instruction();
+            let next_opcode = if phys_addr & 0xFFF != 0xFFF {
+                memory::read8_no_mmap_check(phys_addr + 1)
+            }
+            else {
+                0x40
+            };
+            if next_opcode & 0xF0 == 0x40 {
+                // on the next page or another REX prefix
+                run_prefix_instruction();
+            }
+            else {
+                // the same as run_prefix_instruction without other prefixes
+                *instruction_pointer += 1;
+                if opcode & 8 != 0
+                    || gen::interpreter::is_default_64_operand_size(next_opcode as u32)
+                {
+                    run_instruction(next_opcode | 0x200);
+                }
+                else {
+                    run_instruction(next_opcode | 0x100);
+                }
+            }
             *prefixes = 0;
         }
         else if *is_64 {
@@ -5203,6 +5356,8 @@ pub unsafe fn do_many_cycles_native() {
     {
         cycle_internal();
     }
+    // not in tlb_set_has_code, which is called while the jit state is in use
+    check_tlb_invariants();
     in_cpu_execution = false;
     if irq_check_pending {
         irq_check_pending = false;
@@ -5322,14 +5477,30 @@ pub unsafe fn virt_boundary_write32(low: u64, high: u64, value: i32) {
     memory::write8(high, value >> 24);
 }
 
+#[inline(always)]
 pub unsafe fn safe_read8(addr: u64) -> OrPageFault<i32> {
+    #[inline(never)]
+    unsafe fn read(addr: u64) -> i32 { to_register(safe_read8_inner(addr)) }
+    from_register(read(addr))
+}
+
+#[inline(always)]
+unsafe fn safe_read8_inner(addr: u64) -> OrPageFault<i32> {
     if debug_bp_armed & 2 != 0 {
         dbg_check_data_wp(addr, 1, false);
     }
     Ok(memory::read8(translate_address_read(addr)?))
 }
 
+#[inline(always)]
 pub unsafe fn safe_read16(addr: u64) -> OrPageFault<i32> {
+    #[inline(never)]
+    unsafe fn read(addr: u64) -> i32 { to_register(safe_read16_inner(addr)) }
+    from_register(read(addr))
+}
+
+#[inline(always)]
+unsafe fn safe_read16_inner(addr: u64) -> OrPageFault<i32> {
     if debug_bp_armed & 2 != 0 {
         dbg_check_data_wp(addr, 2, false);
     }
@@ -5341,7 +5512,15 @@ pub unsafe fn safe_read16(addr: u64) -> OrPageFault<i32> {
     }
 }
 
+#[inline(always)]
 pub unsafe fn safe_read32s(addr: u64) -> OrPageFault<i32> {
+    #[inline(never)]
+    unsafe fn read(addr: u64) -> i32 { to_register(safe_read32s_inner(addr)) }
+    from_register(read(addr))
+}
+
+#[inline(always)]
+unsafe fn safe_read32s_inner(addr: u64) -> OrPageFault<i32> {
     if debug_bp_armed & 2 != 0 {
         dbg_check_data_wp(addr, 4, false);
     }
@@ -5357,7 +5536,15 @@ pub unsafe fn safe_read_f32(addr: u64) -> OrPageFault<f32> {
     Ok(f32::from_bits(i32::cast_unsigned(safe_read32s(addr)?)))
 }
 
+#[inline(always)]
 pub unsafe fn safe_read64s(addr: u64) -> OrPageFault<u64> {
+    #[inline(never)]
+    unsafe fn read(addr: u64) -> u64 { to_register(safe_read64s_inner(addr)) }
+    from_register(read(addr))
+}
+
+#[inline(always)]
+unsafe fn safe_read64s_inner(addr: u64) -> OrPageFault<u64> {
     if debug_bp_armed & 2 != 0 {
         dbg_check_data_wp(addr, 8, false);
     }
@@ -6490,7 +6677,15 @@ pub unsafe fn task_switch_test_mmx_jit(eip_offset_in_page: i32) {
     }
 }
 
+#[inline(always)]
 pub unsafe fn read_moffs() -> OrPageFault<u64> {
+    #[inline(never)]
+    unsafe fn read() -> u64 { to_register(read_moffs_inner()) }
+    from_register(read())
+}
+
+#[inline(always)]
+unsafe fn read_moffs_inner() -> OrPageFault<u64> {
     // In 64-bit mode the moffs immediate is 8 bytes (4 with 0x67); otherwise 2
     // or 4 bytes, depending on the address size attribute
     if *is_64 {
@@ -6685,7 +6880,7 @@ pub fn clear_tlb_code(page: u64) {
     unsafe {
         if let Some(slot) = tlb_code_slot(page) {
             if let Some(c) = slot.take() {
-                code_free(c);
+                code_free(c, page);
             }
         }
     }

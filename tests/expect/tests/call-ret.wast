@@ -173,7 +173,7 @@
                     (call $e.safe_write32_slow_jit
                       (get_local $l3)
                       (get_local $l1)
-                      (i32.const 58916864)))
+                      (i32.const 131006464)))
                   (i32.const 1))))
             (i32.store align=1
               (i32.xor
@@ -285,7 +285,7 @@
                   (call $e.jit_find_cache_entry_in_page
                     (i32.load
                       (i32.const 256))
-                    (i32.const 899)
+                    (i32.const 1999)
                     (i32.const 3)))
                 (i32.const 0)))
             (br $B0))

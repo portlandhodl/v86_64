@@ -160,7 +160,15 @@ were both measured slower, because compile time dominates.
   inline (~15 on a data-TLB-cache hit). Smaller code means cheaper
   compilation, which would allow a lower hotness threshold. One idea: one
   shared slow-path call per module.
-- **Cross-block flag liveness.** Deferred lazy flags are per block. A
+- **Module size.** 64-bit code is compiled one page per module
+  (`MAX_PAGES64`), which costs much less compile time than three; jumps
+  between modules go through `jit_jump_cache`. Open: a warm
+  shell loop is about 5-10% slower than with three pages per module. One
+  attempt at compiling hot pages again with three pages fixed that but
+  recompiled far too many pages, so it was slower overall.
+- **Cross-block flag liveness.** Conditions are computed inline if all
+  predecessors of a block end with the same flag-setting instruction
+  (`flags_at_start` in jit.rs), but the commits are still per block. A
   block-end commit is dead when the next block overwrites the flags before
   reading them, which needs join-point-aware liveness. imul's cf/of isn't
   deferred either.

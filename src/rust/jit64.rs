@@ -874,8 +874,8 @@ pub fn instr_8F_jit64(ctx: &mut JitContext, modrm_byte: u8, instr_flags: &mut u3
     gen_interpret_one(ctx, instr_flags);
 }
 
-/// What last set the lazy flags (within the current basic block), which allows conditions to
-/// be computed inline
+/// What last set the lazy flags (in the current basic block or in all of its predecessors), which
+/// allows conditions to be computed inline
 #[derive(Copy, Clone, PartialEq)]
 pub enum Flags64 {
     Unknown,
@@ -1597,8 +1597,10 @@ pub unsafe fn jit64_test_cc(condition: i32) -> i32 {
 /// of the current do_many_cycles is used up (so that timers and interrupts are handled). The
 /// instruction counter must have been updated.
 pub fn gen_chain_to_next_module(ctx: &mut JitContext, reenter_label: Label) {
-    use crate::cpu::cpu::{Code, WASM_TABLE_OFFSET};
-    use std::mem::offset_of;
+    use crate::cpu::cpu::{
+        JitJumpCacheEntry, JIT_JUMP_CACHE_HASH_SHIFT, JIT_JUMP_CACHE_SIZE, WASM_TABLE_OFFSET,
+    };
+    use std::mem::{offset_of, size_of};
 
     // !in_hlt && (int)(jit_chain_instruction_limit - instruction_counter) > 0
     //     && !debug_mode_active()
@@ -1631,146 +1633,109 @@ pub fn gen_chain_to_next_module(ctx: &mut JitContext, reenter_label: Label) {
     ctx.builder.if_void_likely();
     {
         codegen::gen_get_eip64(ctx.builder);
-        let eip = ctx.builder.set_new_local_i64();
+        let eip = ctx.builder.tee_new_local_i64();
 
-        // code = tlb_code_get(canonicalize(eip) >> 12), a pointer to the page's Code or 0
+        // entry = &jit_jump_cache[(eip ^ eip >> JIT_JUMP_CACHE_HASH_SHIFT) % JIT_JUMP_CACHE_SIZE]
         ctx.builder.get_local_i64(&eip);
-        ctx.builder.const_i64(32);
+        ctx.builder.const_i64(JIT_JUMP_CACHE_HASH_SHIFT as i64);
         ctx.builder.shr_u_i64();
-        ctx.builder.eqz_i64();
-        ctx.builder.if_i32();
-        {
-            ctx.builder.get_local_i64(&eip);
-            ctx.builder.wrap_i64_to_i32();
-            ctx.builder.const_i32(12);
-            ctx.builder.shr_u_i32();
-            ctx.builder.const_i32(2);
-            ctx.builder.shl_i32();
-            ctx.builder
-                .load_aligned_i32(&raw const cpu::tlb_code as u32);
-        }
-        ctx.builder.else_();
-        {
-            // eip is canonical, so its arithmetic page number is the tag (cpu::tlb_high_tag)
-            ctx.builder.get_local_i64(&eip);
-            ctx.builder.const_i64(12);
-            ctx.builder.shr_s_i64();
-            let page = ctx.builder.tee_new_local_i64();
-            // slot index: tlb_high_hash(tag)
-            ctx.builder.const_i64(0x9E37_79B9_7F4A_7C15u64 as i64);
-            ctx.builder.mul_i64();
-            ctx.builder.const_i64(25);
-            ctx.builder.shr_u_i64();
-            ctx.builder.wrap_i64_to_i32();
-            ctx.builder.const_i32((TLB_HIGH_SIZE - 1) as i32);
-            ctx.builder.and_i32();
-            let slot = ctx.builder.set_new_local();
+        ctx.builder.xor_i64();
+        ctx.builder.wrap_i64_to_i32();
+        ctx.builder.const_i32((JIT_JUMP_CACHE_SIZE - 1) as i32);
+        ctx.builder.and_i32();
+        ctx.builder
+            .const_i32(size_of::<JitJumpCacheEntry>().trailing_zeros() as i32);
+        ctx.builder.shl_i32();
+        let entry = ctx.builder.set_new_local();
+        let cache = &raw const cpu::jit_jump_cache as u32;
 
-            ctx.builder.get_local(&slot);
-            ctx.builder.const_i32(2);
-            ctx.builder.shl_i32();
-            ctx.builder
-                .load_aligned_i32(&raw const cpu::tlb_code_high as u32);
-            ctx.builder.const_i32(0);
-            ctx.builder.get_local(&slot);
-            ctx.builder.const_i32(3);
-            ctx.builder.shl_i32();
-            ctx.builder
-                .load_aligned_i64(&raw const cpu::tlb_high_page as u32);
-            ctx.builder.get_local_i64(&page);
-            ctx.builder.eq_i64();
-            ctx.builder.select();
-            ctx.builder.free_local(slot);
-            ctx.builder.free_local_i64(page);
+        // jit_jump_cache_generation[eip >> 63] | state_flags
+        ctx.builder.get_local_i64(&eip);
+        ctx.builder.const_i64(63);
+        ctx.builder.shr_u_i64();
+        ctx.builder.wrap_i64_to_i32();
+        ctx.builder.const_i32(2);
+        ctx.builder.shl_i32();
+        ctx.builder
+            .load_aligned_i32(&raw const cpu::jit_jump_cache_generation as u32);
+        ctx.builder
+            .load_fixed_u8(global_pointers::state_flags as u32);
+        ctx.builder.or_i32();
+        let key = ctx.builder.set_new_local();
+
+        ctx.builder.get_local(&entry);
+        ctx.builder
+            .load_aligned_i32(cache + offset_of!(JitJumpCacheEntry, target) as u32);
+        let target = ctx.builder.set_new_local();
+
+        // not in the cache?
+        ctx.builder.get_local(&entry);
+        ctx.builder
+            .load_aligned_i64(cache + offset_of!(JitJumpCacheEntry, eip) as u32);
+        ctx.builder.get_local_i64(&eip);
+        ctx.builder.ne_i64();
+        ctx.builder.get_local(&entry);
+        ctx.builder
+            .load_aligned_i32(cache + offset_of!(JitJumpCacheEntry, key) as u32);
+        ctx.builder.get_local(&key);
+        ctx.builder.ne_i32();
+        ctx.builder.or_i32();
+        ctx.builder.if_void_unlikely();
+        {
+            ctx.builder.get_local_i64(&eip);
+            ctx.builder.get_local(&key);
+            ctx.builder.call_fn2_i64_i32_ret("jit64_find_entry");
+            ctx.builder.set_local(&target);
         }
         ctx.builder.block_end();
-        let code = ctx.builder.tee_new_local();
+        ctx.builder.free_local(entry);
+        ctx.builder.free_local(key);
+        ctx.builder.free_local_i64(eip);
 
-        // code != 0 && code.state_flags == *state_flags && code.state_flags.is_64
-        //
-        // The is_64 test is not redundant with the equality check: the cpu
-        // mode may have changed to compat mode *inside* this module (e.g. an
-        // iret to a 32-bit user segment), in which case the target entry with
-        // matching (compat) state flags holds a 32-bit module — the tail call
-        // below uses the jit64 signature and would trap with a signature
-        // mismatch. Without a chain the main loop dispatches it correctly.
-        ctx.builder.if_void();
+        ctx.builder.get_local(&target);
+        ctx.builder.const_i32(-1);
+        ctx.builder.ne_i32();
+        ctx.builder.if_void_likely();
         {
-            ctx.builder.get_local(&code);
-            ctx.builder.load_u8(offset_of!(Code, state_flags) as u32);
-            let code_flags = ctx.builder.tee_new_local();
-            ctx.builder
-                .load_fixed_u8(global_pointers::state_flags as u32);
+            // in this module?
+            ctx.builder.get_local(&target);
+            ctx.builder.const_i32(16);
+            ctx.builder.shr_u_i32();
+            ctx.builder.const_i32(ctx.wasm_table_index.to_u16() as i32);
             ctx.builder.eq_i32();
-            // code must be a jit64 module (compat mode compiles to 32-bit modules)
-            ctx.builder.get_local(&code_flags);
-            ctx.builder.const_i32(1 << 4); // CachedStateFlags is_64 bit
-            ctx.builder.and_i32();
-            ctx.builder.eqz_i32();
-            ctx.builder.eqz_i32();
-            ctx.builder.and_i32();
-            ctx.builder.free_local(code_flags);
             ctx.builder.if_void();
             {
-                // state = code.state_table[eip & 0xFFF]
-                ctx.builder.get_local(&code);
-                ctx.builder.get_local_i64(&eip);
-                ctx.builder.wrap_i64_to_i32();
-                ctx.builder.const_i32(0xFFF);
+                ctx.builder.get_local(&target);
+                ctx.builder.const_i32(0xFFFF);
                 ctx.builder.and_i32();
-                ctx.builder.const_i32(1);
-                ctx.builder.shl_i32();
-                ctx.builder.add_i32();
                 ctx.builder
-                    .load_aligned_u16(offset_of!(Code, state_table) as u32);
-                let state = ctx.builder.tee_new_local();
-                ctx.builder.const_i32(u16::MAX as i32);
-                ctx.builder.ne_i32();
-                // the target module almost always has an entry for the target address
-                // (u16::MAX marks "not present"; the interpreter trains the table)
-                ctx.builder.if_void_likely();
-                {
-                    // in this module?
-                    ctx.builder.get_local(&code);
-                    ctx.builder
-                        .load_aligned_u16(offset_of!(Code, wasm_table_index) as u32);
-                    ctx.builder.const_i32(ctx.wasm_table_index.to_u16() as i32);
-                    ctx.builder.eq_i32();
-                    ctx.builder.if_void();
-                    {
-                        ctx.builder.get_local(&state);
-                        ctx.builder
-                            .set_local(&ctx.builder.arg_local_initial_state.unsafe_clone());
-                        // counted in the instruction counter already
-                        ctx.builder.const_i32(0);
-                        ctx.builder.set_local(&ctx.instruction_counter);
-                        ctx.builder.br(reenter_label);
-                    }
-                    ctx.builder.block_end();
-
-                    codegen::gen_profiler_stat_increment(
-                        ctx.builder,
-                        crate::profiler::stat::RUN_FROM_CACHE,
-                    );
-                    ctx.builder.get_local(&state);
-                    for r in 0..16 {
-                        ctx.builder.get_local_i64(&reg_local(ctx, r));
-                    }
-                    ctx.builder.get_local(&code);
-                    ctx.builder
-                        .load_aligned_u16(offset_of!(Code, wasm_table_index) as u32);
-                    ctx.builder.const_i32(WASM_TABLE_OFFSET as i32);
-                    ctx.builder.add_i32();
-                    ctx.builder.return_call_indirect_jit64();
-                }
-                ctx.builder.block_end();
-                ctx.builder.free_local(state);
+                    .set_local(&ctx.builder.arg_local_initial_state.unsafe_clone());
+                // counted in the instruction counter already
+                ctx.builder.const_i32(0);
+                ctx.builder.set_local(&ctx.instruction_counter);
+                ctx.builder.br(reenter_label);
             }
             ctx.builder.block_end();
+
+            codegen::gen_profiler_stat_increment(
+                ctx.builder,
+                crate::profiler::stat::RUN_FROM_CACHE,
+            );
+            ctx.builder.get_local(&target);
+            ctx.builder.const_i32(0xFFFF);
+            ctx.builder.and_i32();
+            for r in 0..16 {
+                ctx.builder.get_local_i64(&reg_local(ctx, r));
+            }
+            ctx.builder.get_local(&target);
+            ctx.builder.const_i32(16);
+            ctx.builder.shr_u_i32();
+            ctx.builder.const_i32(WASM_TABLE_OFFSET as i32);
+            ctx.builder.add_i32();
+            ctx.builder.return_call_indirect_jit64();
         }
         ctx.builder.block_end();
-        ctx.builder.free_local(code);
-        ctx.builder.free_local_i64(eip);
+        ctx.builder.free_local(target);
     }
     ctx.builder.block_end();
 }

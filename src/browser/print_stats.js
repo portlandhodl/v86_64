@@ -153,6 +153,7 @@ function print_misc_stats(cpu)
     text += "Config:\n";
     text += "JIT_DISABLED=" + cpu.wm.exports["get_jit_config"](0) + "\n";
     text += "MAX_PAGES=" + cpu.wm.exports["get_jit_config"](1) + "\n";
+    text += "MAX_PAGES64=" + cpu.wm.exports["get_jit_config"](11) + "\n";
     text += "JIT_USE_LOOP_SAFETY=" + Boolean(cpu.wm.exports["get_jit_config"](2)) + "\n";
     text += "MAX_EXTRA_BASIC_BLOCKS=" + cpu.wm.exports["get_jit_config"](3) + "\n";
 

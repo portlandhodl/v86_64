@@ -225,7 +225,7 @@
                     (call $e.safe_write32_slow_jit
                       (get_local $l1)
                       (get_local $l2)
-                      (i32.const 58916864)))
+                      (i32.const 131006464)))
                   (i32.const 1))))
             (i32.store align=1
               (i32.xor

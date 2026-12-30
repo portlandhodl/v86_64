@@ -78,6 +78,10 @@ static mut JIT32_CHAINING: bool = false;
 //   See https://bugs.chromium.org/p/v8/issues/detail?id=9697 and https://bugs.chromium.org/p/v8/issues/detail?id=9141
 //   Will hopefully be fixed in the near future by generating direct control flow
 static mut MAX_PAGES: u32 = 3;
+// The same for 64-bit code. Compiled code continues directly with the next module, so there is
+// little to gain from larger modules, but they contain code that is also in other modules and take
+// the wasm engine longer to optimise.
+static mut MAX_PAGES64: u32 = 1;
 
 static mut JIT_USE_LOOP_SAFETY: bool = true;
 
@@ -91,7 +95,9 @@ static mut JIT_HOTNESS_THRESHOLD: u32 = JIT_THRESHOLD;
 pub const BRTABLE_CUTOFF: usize = 10;
 
 // needs to be synced to const.js
-pub const WASM_TABLE_SIZE: u32 = 900;
+pub const WASM_TABLE_SIZE: u32 = 2000;
+// The number of modules after which all of them are deleted. Lower values are for tests
+static mut JIT_MAX_MODULES: u32 = WASM_TABLE_SIZE - 1;
 
 pub const CHECK_JIT_STATE_INVARIANTS: bool = false;
 
@@ -193,7 +199,33 @@ impl PageJitSlot {
 
 struct EntryPointSet {
     page: Page,
-    offsets: HashSet<u16>,
+    offsets: EntryOffsets,
+}
+
+/// Offsets of entry points in a page. The interpreter inserts the start of every block it runs,
+/// almost always one that is already in the set
+struct EntryOffsets {
+    is_set: [u64; 64],
+    offsets: Vec<u16>,
+}
+impl EntryOffsets {
+    fn new() -> Self {
+        EntryOffsets {
+            is_set: [0; 64],
+            offsets: Vec::new(),
+        }
+    }
+    #[inline(always)]
+    fn insert(&mut self, offset: u16) {
+        dbg_assert!(offset < 0x1000);
+        let word = &mut self.is_set[offset as usize >> 6 & 63];
+        let bit = 1 << (offset & 63);
+        if *word & bit == 0 {
+            *word |= bit;
+            self.offsets.push(offset);
+        }
+    }
+    fn iter(&self) -> std::slice::Iter<'_, u16> { self.offsets.iter() }
 }
 
 struct JitState {
@@ -214,7 +246,7 @@ struct JitState {
     entry_sets: Vec<Option<EntryPointSet>>,
     entry_sets_free: Vec<u32>,
     fallback_hotness: HashMap<Page, u32>,
-    fallback_entry_points: HashMap<Page, HashSet<u16>>,
+    fallback_entry_points: HashMap<Page, EntryOffsets>,
     pages: HashMap<Page, PageInfo>,
     wasm_table_index_free_list: Vec<WasmTableIndex>,
     compiling: Option<(WasmTableIndex, CompilingPageState)>,
@@ -256,7 +288,7 @@ fn reset_hotness(ctx: &mut JitState, page: Page) {
     }
 }
 
-fn get_entry_set<'a>(ctx: &'a JitState, page: Page) -> Option<&'a HashSet<u16>> {
+fn get_entry_set<'a>(ctx: &'a JitState, page: Page) -> Option<&'a EntryOffsets> {
     match page_slot(&ctx.page_states, page) {
         Some(i) => {
             let e = ctx.page_states[i].entry_set;
@@ -283,7 +315,8 @@ fn has_entry_points(ctx: &JitState, page: Page) -> bool {
 /// Get or create the page's entry-point set; the second return value is true when it was
 /// created by this call. Creation has no other side effects; the caller at the block-exit hot
 /// path additionally marks the page's tlb entries (as the old or_insert_with closure did).
-fn get_or_create_entry_set(ctx: &mut JitState, page: Page) -> (&mut HashSet<u16>, bool) {
+#[inline]
+fn get_or_create_entry_set(ctx: &mut JitState, page: Page) -> (&mut EntryOffsets, bool) {
     match page_slot(&ctx.page_states, page) {
         Some(i) => {
             let e = ctx.page_states[i].entry_set;
@@ -301,14 +334,14 @@ fn get_or_create_entry_set(ctx: &mut JitState, page: Page) -> (&mut HashSet<u16>
             };
             ctx.entry_sets[idx] = Some(EntryPointSet {
                 page,
-                offsets: HashSet::default(),
+                offsets: EntryOffsets::new(),
             });
             ctx.page_states[i].entry_set = idx as u32 + 1;
             (&mut ctx.entry_sets[idx].as_mut().unwrap().offsets, true)
         },
         None => match ctx.fallback_entry_points.entry(page) {
             std::collections::hash_map::Entry::Occupied(o) => (o.into_mut(), false),
-            std::collections::hash_map::Entry::Vacant(v) => (v.insert(HashSet::default()), true),
+            std::collections::hash_map::Entry::Vacant(v) => (v.insert(EntryOffsets::new()), true),
         },
     }
 }
@@ -808,8 +841,15 @@ fn jit_find_basic_blocks(
     let mut page_blacklist = HashSet::default();
 
     // 16-bit doesn't work correctly, most likely due to instruction pointer wrap-around
-    let max_pages =
-        if cpu.state_flags.is_32() || cpu.state_flags.is_64() { unsafe { MAX_PAGES } } else { 1 };
+    let max_pages = if cpu.state_flags.is_64() {
+        unsafe { MAX_PAGES64 }
+    }
+    else if cpu.state_flags.is_32() {
+        unsafe { MAX_PAGES }
+    }
+    else {
+        1
+    };
 
     for virt_addr in entry_points {
         let ok = follow_jump(
@@ -1299,7 +1339,8 @@ fn jit_analyze_and_generate(
         }
     }
 
-    if ctx.wasm_table_index_free_list.is_empty() {
+    let module_count = WASM_TABLE_SIZE - 1 - ctx.wasm_table_index_free_list.len() as u32;
+    if module_count >= unsafe { JIT_MAX_MODULES } {
         dbg_log!("wasm_table_index_free_list empty, clearing cache");
 
         // When no free slots are available, delete all cached modules. We could increase the
@@ -1328,7 +1369,7 @@ fn jit_analyze_and_generate(
     dbg_assert!(wasm_table_index != WasmTableIndex(0));
 
     dbg_assert!(!pages.is_empty());
-    dbg_assert!(pages.len() <= unsafe { MAX_PAGES } as usize);
+    dbg_assert!(pages.len() <= unsafe { MAX_PAGES.max(MAX_PAGES64) } as usize);
 
     let basic_block_by_addr: HashMap<u64, BasicBlock> =
         basic_blocks.into_iter().map(|b| (b.addr, b)).collect();
@@ -1532,6 +1573,7 @@ pub fn set_tlb_code(
             c
         },
         Some(mut c) => unsafe {
+            cpu::jit_jump_cache_flush(virt_page);
             let c = c.as_mut();
             c.state_table.fill(u16::MAX);
             c.state_flags = state_flags;
@@ -1683,6 +1725,35 @@ fn jit_generate_module(
 
     let mut label_for_addr: HashMap<u64, (Label, Option<u16>)> = HashMap::default();
 
+    // 64-bit jit: a block starts with the flags state that all of its predecessors end with, so
+    // that a condition can be computed inline if the flags were set in a previous block
+    // (cmp; je; ja). The flags themselves are committed to memory between blocks.
+    // Only done for blocks that aren't entered from outside of the module and whose
+    // predecessors were all generated before (i.e., not for loops).
+    let mut predecessors: HashMap<u64, Vec<u64>> = HashMap::default();
+    if state_flags.is_64() {
+        for b in basic_blocks.values() {
+            let (next, taken) = match b.ty {
+                BasicBlockType::Normal {
+                    next_block_addr, ..
+                } => (next_block_addr, None),
+                BasicBlockType::ConditionalJump {
+                    next_block_addr,
+                    next_block_branch_taken_addr,
+                    ..
+                } => (next_block_addr, next_block_branch_taken_addr),
+                BasicBlockType::Exit | BasicBlockType::AbsoluteEip => (None, None),
+            };
+            for next in next.into_iter().chain(taken) {
+                predecessors.entry(next).or_default().push(b.addr);
+            }
+        }
+    }
+    // The state at the start and the end of the blocks generated so far. A block may be generated
+    // more than once: all copies start (and therefore end) with the same state
+    let mut flags_at_start: HashMap<u64, crate::jit64::Flags64> = HashMap::default();
+    let mut flags_at_end: HashMap<u64, crate::jit64::Flags64> = HashMap::default();
+
     enum Work {
         WasmStructure(WasmStructure),
         BlockEnd {
@@ -1711,7 +1782,23 @@ fn jit_generate_module(
         match block {
             Work::WasmStructure(WasmStructure::BasicBlock(addr)) => {
                 let block = basic_blocks.get(&addr).unwrap();
+                ctx.flags64 = *flags_at_start.entry(addr).or_insert_with(|| {
+                    dbg_assert!(block.is_entry_block || !entry_blocks.contains(&addr));
+                    if block.is_entry_block {
+                        return crate::jit64::Flags64::Unknown;
+                    }
+                    let mut states = predecessors
+                        .get(&addr)
+                        .into_iter()
+                        .flatten()
+                        .map(|p| flags_at_end.get(p).copied());
+                    match states.next() {
+                        Some(Some(state)) if states.all(|s| s == Some(state)) => state,
+                        _ => crate::jit64::Flags64::Unknown,
+                    }
+                });
                 jit_generate_basic_block(ctx, block);
+                flags_at_end.insert(addr, ctx.flags64);
 
                 // 64-bit jit: commit the deferred lazy flags at the end of the block; the
                 // conditional-jump glue instead commits in gen_condition_fn, after the
@@ -2484,6 +2571,7 @@ fn jit_generate_module(
     return entries;
 }
 
+/// ctx.flags64 has to be the state of the flags at the start of the block
 fn jit_generate_basic_block(ctx: &mut JitContext, block: &BasicBlock) {
     let needs_eip_updated = match block.ty {
         BasicBlockType::Exit => true,
@@ -2513,7 +2601,6 @@ fn jit_generate_basic_block(ctx: &mut JitContext, block: &BasicBlock) {
     ctx.cpu.page_end = (start_addr & !0xFFF) + 0x1000;
     ctx.current_instruction = Instruction::Other;
     ctx.previous_instruction = Instruction::Other;
-    ctx.flags64 = crate::jit64::Flags64::Unknown;
     ctx.jit64_sse_checked = false;
     // deferred lazy flags are committed at the end of every block (below and in the
     // conditional-jump glue), so a block always starts with a clean state
@@ -2769,7 +2856,7 @@ fn jit_dirty_page_ctx(ctx: &mut JitState, page: Page) {
                         Some(c) => unsafe {
                             let w = c.as_ref().wasm_table_index;
                             if wasm_table_index == w {
-                                cpu::code_free(c);
+                                cpu::code_free(c, page);
                                 *slot = None;
                                 if !has_entry_points(ctx, tlb_physical_page)
                                     && !ctx.pages.contains_key(&tlb_physical_page)
@@ -3006,6 +3093,9 @@ pub unsafe fn set_jit_config(index: u32, value: u32) {
         8 => crate::jit64::JIT64_DEFER_FLAGS = value != 0,
         9 => crate::jit64::JIT64_TLB_CACHE = value != 0,
         10 => JIT32_CHAINING = value != 0,
+        11 => MAX_PAGES64 = value,
+        12 => cpu::CHECK_TLB_INVARIANTS = value != 0,
+        13 => JIT_MAX_MODULES = value.clamp(1, WASM_TABLE_SIZE - 1),
         _ => dbg_assert!(false),
     }
 }
@@ -3023,6 +3113,9 @@ pub unsafe fn get_jit_config(index: u32) -> u32 {
         8 => crate::jit64::JIT64_DEFER_FLAGS as u32,
         9 => crate::jit64::JIT64_TLB_CACHE as u32,
         10 => JIT32_CHAINING as u32,
+        11 => MAX_PAGES64,
+        12 => cpu::CHECK_TLB_INVARIANTS as u32,
+        13 => JIT_MAX_MODULES,
         _ => 0,
     }
 }
