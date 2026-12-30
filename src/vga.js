@@ -459,7 +459,7 @@ VGAScreen.prototype.get_state = function()
     state[50] = this.vertical_blank_start;
     state[51] = this.underline_location_register;
     state[52] = this.preset_row_scan;
-    state[53] = this.offset_register;
+    // 53 (formerly a duplicate of offset_register)
     state[54] = this.palette_source;
     state[55] = this.attribute_mode;
     state[56] = this.color_plane_enable;
@@ -471,6 +471,9 @@ VGAScreen.prototype.get_state = function()
     state[62] = this.dac_mask;
     state[63] = this.character_map_select;
     state[64] = this.font_page_ab_enabled;
+    state[65] = this.svga_offset_x;
+    state[66] = this.svga_offset_y;
+    state[67] = this.svga_version;
 
     return state;
 };
@@ -530,7 +533,6 @@ VGAScreen.prototype.set_state = function(state)
     this.vertical_blank_start = state[50];
     this.underline_location_register = state[51];
     this.preset_row_scan = state[52];
-    this.offset_register = state[53];
     this.palette_source = state[54];
     this.attribute_mode = state[55];
     this.color_plane_enable = state[56];
@@ -542,6 +544,19 @@ VGAScreen.prototype.set_state = function(state)
     this.dac_mask = state[62] === undefined ? 0xFF : state[62];
     this.character_map_select = state[63] === undefined ? 0 : state[63];
     this.font_page_ab_enabled = state[64] === undefined ? 0 : state[64];
+    if(state[65] !== undefined)
+    {
+        this.svga_offset_x = state[65];
+        this.svga_offset_y = state[66];
+        this.svga_version = state[67];
+    }
+    else
+    {
+        // old state images only contain svga_offset
+        this.svga_offset_x = this.svga_width ? this.svga_offset % this.svga_width : 0;
+        this.svga_offset_y = this.svga_width ? this.svga_offset / this.svga_width | 0 : 0;
+        this.svga_version = 0xB0C5;
+    }
 
     this.screen.set_mode(this.graphical_mode);
 
@@ -2090,9 +2105,9 @@ VGAScreen.prototype.port3D5_read = function()
         case 0xB:
             return this.cursor_scanline_end;
         case 0xC:
-            return this.start_address & 0xFF;
-        case 0xD:
             return this.start_address >> 8;
+        case 0xD:
+            return this.start_address & 0xFF;
         case 0xE:
             return this.cursor_address >> 8;
         case 0xF:

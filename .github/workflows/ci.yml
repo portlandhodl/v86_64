@@ -41,7 +41,7 @@ jobs:
       - name: Install APT packages
         run: |
           sudo apt-get update -y
-          sudo apt-get install nasm gdb qemu-system-x86 libc6-dev-i386 -y
+          sudo apt-get install nasm gdb qemu-system-x86 libc6-dev-i386 gcc-multilib -y
 
       - name: Build all-debug
         run: |
@@ -62,7 +62,7 @@ jobs:
         id: cache-kvm-unit-test
         with:
           path: tests/kvm-unit-tests/
-          key: ${{ runner.os }}-kvm-unit-test
+          key: ${{ runner.os }}-kvm-unit-test-${{ hashFiles('tests/kvm-unit-tests/build.sh', 'tests/kvm-unit-tests/x86/*.c') }}
 
       - name: Build kvm-unit-test
         if: steps.cache-kvm-unit-test.outputs.cache-hit != 'true'
@@ -74,6 +74,13 @@ jobs:
           tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/taskswitch2.flat
           tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/realmode.flat
           tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/pat.flat
+          tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/pgwalk-l2-wp-user.flat
+          tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/pgwalk-l4-jit-alias-user.flat
+          tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/pgwalk-m1-invlpg-largepage.flat
+          tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/pgwalk-m2-pae-pse.flat
+          tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/pgwalk-l3-cr3-pcd.flat
+          tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/pgwalk-jit-alias-jump.flat
+          tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/pgwalk-jit-alias-jcc.flat
 
       - name: Fetch namsmtests cache
         uses: actions/cache@v5

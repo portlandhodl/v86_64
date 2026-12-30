@@ -421,6 +421,11 @@ longmode-tests: build/v86-debug.wasm
 	JIT_THRESHOLD=1 JIT64_MAX_PAGES=3 ./tests/longmode/jumpcache.js
 	JIT_THRESHOLD=1 JIT64_MERGE_SAMPLES=1 JIT64_MERGE_BYTES_PER_SAMPLE=100000000 ./tests/longmode/jumpcache.js
 	JIT_THRESHOLD=1 JIT64_MERGE_SAMPLES=2 JIT64_MERGE_BYTES_PER_SAMPLE=100000000 JIT_MAX_MODULES=80 ./tests/longmode/jumpcache.js
+	./tests/longmode/paging.js
+	DISABLE_JIT=1 ./tests/longmode/paging.js
+	JIT_THRESHOLD=1 ./tests/longmode/paging.js
+	JIT64_CHAINING=0 ./tests/longmode/paging.js
+	JIT64_MAX_PAGES=3 ./tests/longmode/paging.js
 
 jitpagingtests: build/v86-debug.wasm
 	$(MAKE) -C tests/jit-paging test-jit test-jit-smc
@@ -446,6 +451,13 @@ kvm-unit-test: build/v86-debug.wasm
 	tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/realmode.flat
 	tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/nx.flat
 	tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/pat.flat
+	tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/pgwalk-l2-wp-user.flat
+	tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/pgwalk-l4-jit-alias-user.flat
+	tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/pgwalk-m1-invlpg-largepage.flat
+	tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/pgwalk-m2-pae-pse.flat
+	tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/pgwalk-l3-cr3-pcd.flat
+	tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/pgwalk-jit-alias-jump.flat
+	tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/pgwalk-jit-alias-jcc.flat
 
 kvm-unit-test-release: build/libv86.mjs build/v86.wasm
 	tests/kvm-unit-tests/build.sh
@@ -454,6 +466,13 @@ kvm-unit-test-release: build/libv86.mjs build/v86.wasm
 	TEST_RELEASE_BUILD=1 tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/realmode.flat
 	TEST_RELEASE_BUILD=1 tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/nx.flat
 	TEST_RELEASE_BUILD=1 tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/pat.flat
+	TEST_RELEASE_BUILD=1 tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/pgwalk-l2-wp-user.flat
+	TEST_RELEASE_BUILD=1 tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/pgwalk-l4-jit-alias-user.flat
+	TEST_RELEASE_BUILD=1 tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/pgwalk-m1-invlpg-largepage.flat
+	TEST_RELEASE_BUILD=1 tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/pgwalk-m2-pae-pse.flat
+	TEST_RELEASE_BUILD=1 tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/pgwalk-l3-cr3-pcd.flat
+	TEST_RELEASE_BUILD=1 tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/pgwalk-jit-alias-jump.flat
+	TEST_RELEASE_BUILD=1 tests/kvm-unit-tests/run.mjs tests/kvm-unit-tests/x86/pgwalk-jit-alias-jcc.flat
 
 expect-tests: build/v86-debug.wasm build/libwabt.cjs
 	make -C tests/expect/tests
@@ -495,6 +514,7 @@ api-tests: build/v86-debug.wasm
 	./tests/api/clean-shutdown.js
 	./tests/api/state.js
 	./tests/api/state-fresh.js
+	./tests/api/state-zstd.js
 	./tests/api/reset.js
 	./tests/api/reset-apic.js
 	./tests/api/floppy.js

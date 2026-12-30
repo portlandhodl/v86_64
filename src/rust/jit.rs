@@ -1790,7 +1790,10 @@ pub fn set_tlb_code(
     // no entry points for non-executable pages: cycle_internal enters the jitted code through
     // them without fetching (and checking nx) first
     let entry = unsafe { cpu::tlb_pick_entry(virt_page << 12) } as i32;
-    if entry & (cpu::TLB_VALID | cpu::TLB_NOT_EXECUTABLE) != cpu::TLB_VALID {
+    // for the same reason, none for user code on pages the user can't access (the physical page may
+    // be mapped elsewhere with access)
+    let no_user = if state_flags.cpl3() { cpu::TLB_NO_USER } else { 0 };
+    if entry & (cpu::TLB_VALID | cpu::TLB_NOT_EXECUTABLE | no_user) != cpu::TLB_VALID {
         cpu::clear_tlb_code(virt_page);
         return;
     }
@@ -1836,6 +1839,19 @@ enum FlagsAfterJump {
     Drop,
     /// The block starts with the same deferred flags
     Carry,
+}
+
+/// Whether the relative jump at the end of the block leads to another virtual page. Its target can
+/// be on the same physical page nevertheless, if that is mapped more than once
+fn jump_changes_page(
+    cpu: &CpuContext,
+    block: &BasicBlock,
+    jump_offset: i32,
+    jump_offset_is_32: bool,
+) -> bool {
+    let virt_end_addr = block.virt_addr.wrapping_add(block.end_addr - block.addr);
+    let target = jump_target(cpu, virt_end_addr, jump_offset, jump_offset_is_32);
+    target >> 12 != block.virt_addr >> 12
 }
 
 fn jit_generate_module(
@@ -2074,37 +2090,36 @@ fn jit_generate_module(
                 flags_at_end.insert(addr, ctx.flags64);
 
                 // What happens to deferred flags when jumping to the given block
-                let flags_after_jump =
-                    |ctx: &JitContext,
-                     carried: &HashMap<u64, crate::jit64::DeferredFlags64>,
-                     target: Option<u64>| {
-                        let target = match target {
-                            Some(t) if Page::page_of(t) == Page::page_of(addr) => t,
-                            _ => return FlagsAfterJump::Commit,
-                        };
-                        if !unsafe { crate::jit64::JIT64_CARRY_FLAGS }
-                            || block.has_sti
-                            || dispatched_blocks.contains(&target)
-                        {
-                            return FlagsAfterJump::Commit;
-                        }
-                        let target_block = basic_blocks.get(&target).unwrap();
-                        if target_block.crosses_page {
-                            return FlagsAfterJump::Commit;
-                        }
-                        if crate::jit64::block_overwrites_flags(ctx, target, target_block.end_addr)
-                        {
-                            return FlagsAfterJump::Drop;
-                        }
-                        if !target_block.is_entry_block
-                            && predecessors.get(&target).map_or(false, |p| p.len() == 1)
-                            && (!flags_at_start.contains_key(&target)
-                                || carried.get(&target) == ctx.jit64_deferred.as_ref())
-                        {
-                            return FlagsAfterJump::Carry;
-                        }
-                        FlagsAfterJump::Commit
+                let flags_after_jump = |ctx: &JitContext,
+                                        carried: &HashMap<u64, crate::jit64::DeferredFlags64>,
+                                        target: Option<u64>,
+                                        changes_page: bool| {
+                    let target = match target {
+                        Some(t) if !changes_page => t,
+                        _ => return FlagsAfterJump::Commit,
                     };
+                    if !unsafe { crate::jit64::JIT64_CARRY_FLAGS }
+                        || block.has_sti
+                        || dispatched_blocks.contains(&target)
+                    {
+                        return FlagsAfterJump::Commit;
+                    }
+                    let target_block = basic_blocks.get(&target).unwrap();
+                    if target_block.crosses_page {
+                        return FlagsAfterJump::Commit;
+                    }
+                    if crate::jit64::block_overwrites_flags(ctx, target, target_block.end_addr) {
+                        return FlagsAfterJump::Drop;
+                    }
+                    if !target_block.is_entry_block
+                        && predecessors.get(&target).map_or(false, |p| p.len() == 1)
+                        && (!flags_at_start.contains_key(&target)
+                            || carried.get(&target) == ctx.jit64_deferred.as_ref())
+                    {
+                        return FlagsAfterJump::Carry;
+                    }
+                    FlagsAfterJump::Commit
+                };
 
                 // 64-bit jit: commit the deferred lazy flags at the end of the block; the
                 // conditional-jump glue instead commits in gen_condition_fn, after the
@@ -2112,9 +2127,18 @@ fn jit_generate_module(
                 match block.ty {
                     BasicBlockType::ConditionalJump { .. } => {},
                     BasicBlockType::Normal {
-                        next_block_addr, ..
+                        next_block_addr,
+                        jump_offset,
+                        jump_offset_is_32,
                     } if ctx.jit64_deferred.is_some() => {
-                        match flags_after_jump(ctx, &flags_carried_to, next_block_addr) {
+                        let changes_page =
+                            jump_changes_page(ctx.cpu, block, jump_offset, jump_offset_is_32);
+                        match flags_after_jump(
+                            ctx,
+                            &flags_carried_to,
+                            next_block_addr,
+                            changes_page,
+                        ) {
                             FlagsAfterJump::Commit => crate::jit64::gen_commit_deferred_flags(ctx),
                             FlagsAfterJump::Drop => ctx.jit64_deferred = None,
                             FlagsAfterJump::Carry => {
@@ -2248,7 +2272,7 @@ fn jit_generate_module(
                         // - All instructions that don't change eip
                         // - Unconditional jumps
 
-                        if Page::page_of(next_block_addr) != Page::page_of(block.addr) {
+                        if jump_changes_page(ctx.cpu, block, jump_offset, jump_offset_is_32) {
                             if jump_offset_is_32 {
                                 codegen::gen_set_eip_low_bits_and_jump_rel(
                                     ctx,
@@ -2353,6 +2377,9 @@ fn jit_generate_module(
 
                         codegen::gen_profiler_stat_increment(ctx.builder, stat::CONDITIONAL_JUMP);
 
+                        let taken_changes_page =
+                            jump_changes_page(ctx.cpu, block, jump_offset, jump_offset_is_32);
+
                         #[derive(PartialEq)]
                         enum Case {
                             BranchTaken,
@@ -2368,14 +2395,15 @@ fn jit_generate_module(
                             // second case branches unconditionally or falls through
 
                             if is_first {
-                                let condition = if case == Case::BranchNotTaken {
-                                    condition ^ 1
-                                }
-                                else {
-                                    condition
-                                };
                                 if state_flags.is_64() {
-                                    crate::jit64::gen_condition_fn_no_commit(ctx, condition);
+                                    let negate = (case == Case::BranchNotTaken) as u8;
+                                    crate::jit64::gen_condition_fn_no_commit(
+                                        ctx,
+                                        condition ^ negate,
+                                    );
+                                }
+                                else if case == Case::BranchNotTaken {
+                                    codegen::gen_condition_fn_negated(ctx, condition);
                                 }
                                 else {
                                     codegen::gen_condition_fn(ctx, condition);
@@ -2387,9 +2415,14 @@ fn jit_generate_module(
                                         ctx,
                                         &flags_carried_to,
                                         next_block_branch_taken_addr,
+                                        taken_changes_page,
                                     );
-                                    let not_taken =
-                                        flags_after_jump(ctx, &flags_carried_to, next_block_addr);
+                                    let not_taken = flags_after_jump(
+                                        ctx,
+                                        &flags_carried_to,
+                                        next_block_addr,
+                                        false,
+                                    );
                                     if taken == FlagsAfterJump::Commit
                                         && not_taken == FlagsAfterJump::Commit
                                     {
@@ -2438,8 +2471,14 @@ fn jit_generate_module(
                             };
 
                             if let Some(next_block_addr) = next_block_addr {
-                                if Page::page_of(next_block_addr) != Page::page_of(block.addr) {
-                                    dbg_assert!(case == Case::BranchTaken); // currently not possible in other case
+                                // the next instruction is on the same page
+                                let page_switch = case == Case::BranchTaken && taken_changes_page;
+                                dbg_assert!(
+                                    page_switch
+                                        || Page::page_of(next_block_addr)
+                                            == Page::page_of(block.addr)
+                                );
+                                if page_switch {
                                     if is_first {
                                         ctx.builder.if_i32();
                                         if let Some(flags) = &commit {
@@ -2545,10 +2584,7 @@ fn jit_generate_module(
                                             ctx.builder.br(br);
                                             ctx.builder.block_end();
                                         }
-                                        else if commit.is_some()
-                                            && Page::page_of(next_block_addr)
-                                                == Page::page_of(block.addr)
-                                        {
+                                        else if commit.is_some() && !page_switch {
                                             ctx.builder.if_void();
                                             crate::jit64::gen_emit_deferred_flags(
                                                 ctx,
@@ -2639,8 +2675,7 @@ fn jit_generate_module(
 
                             dbg_log!(
                                 "Conditional control flow: fallthrough in both cases, page_switch={} next_is_multi={}",
-                                Page::page_of(next_block_branch_taken_addr)
-                                    != Page::page_of(block.addr),
+                                taken_changes_page,
                                 next_addr.as_ref().unwrap().len() > 1,
                             );
 
@@ -2648,9 +2683,7 @@ fn jit_generate_module(
                                 Page::page_of(next_block_addr) == Page::page_of(block.addr)
                             ); // currently not possible
 
-                            if Page::page_of(next_block_branch_taken_addr)
-                                != Page::page_of(block.addr)
-                            {
+                            if taken_changes_page {
                                 codegen::gen_condition_fn(ctx, condition);
                                 ctx.builder.if_void();
 
@@ -2686,19 +2719,21 @@ fn jit_generate_module(
                                     next_block_branch_taken_addr,
                                 );
 
-                                dbg_assert!(next_addr.unwrap().len() > 1);
+                                // both branches can lead to the same block if the page is mapped
+                                // more than once
+                                if next_addr.unwrap().len() > 1 {
+                                    let target_index_taken =
+                                        *index_for_addr.get(&next_block_branch_taken_addr).unwrap();
+                                    let target_index_not_taken =
+                                        *index_for_addr.get(&next_block_addr).unwrap();
 
-                                let target_index_taken =
-                                    *index_for_addr.get(&next_block_branch_taken_addr).unwrap();
-                                let target_index_not_taken =
-                                    *index_for_addr.get(&next_block_addr).unwrap();
+                                    ctx.builder.const_i32(target_index_taken.into());
+                                    ctx.builder.set_local(target_block);
 
-                                ctx.builder.const_i32(target_index_taken.into());
-                                ctx.builder.set_local(target_block);
-
-                                ctx.builder.else_();
-                                ctx.builder.const_i32(target_index_not_taken.into());
-                                ctx.builder.set_local(target_block);
+                                    ctx.builder.else_();
+                                    ctx.builder.const_i32(target_index_not_taken.into());
+                                    ctx.builder.set_local(target_block);
+                                }
 
                                 ctx.builder.block_end();
                             }

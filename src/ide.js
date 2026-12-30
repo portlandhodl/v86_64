@@ -2241,7 +2241,7 @@ IDEInterface.prototype.ata_advance = function(cmd, sectors)
         this.lba_low_reg = new_sector & 0xFF;
         this.lba_mid_reg = new_sector >> 8 & 0xFF;
         this.lba_high_reg = new_sector >> 16 & 0xFF;
-        this.head = this.head & ~0xF | new_sector & 0xF;
+        this.head = this.head & ~0xF | new_sector >> 24 & 0xF;
     }
     else // chs
     {
@@ -2299,7 +2299,7 @@ IDEInterface.prototype.ata_read_sectors = function(cmd)
             this.data_set(data);
             this.status_reg = ATA_SR_DRDY|ATA_SR_DSC|ATA_SR_DRQ;
             this.data_end = is_single ? 512 : Math.min(byte_count, this.sectors_per_drq * 512);
-            this.ata_advance(cmd, is_single ? 1 : Math.min(count, this.sectors_per_track));
+            this.ata_advance(cmd, is_single ? 1 : Math.min(count, this.sectors_per_drq));
 
             this.push_irq();
             this.report_read_end(byte_count);
@@ -2609,7 +2609,7 @@ IDEInterface.prototype.create_identify_packet = function()
         let ofs8 = ofs16 << 1;
         const len8 = len16 << 1;
         const end8 = ofs8 + len8;
-        out_buffer.fill(32, ofs8, len8); // fill output buffer with ASCII whitespace
+        out_buffer.fill(32, ofs8, end8); // fill output buffer with ASCII whitespace
         for(let i_str = 0; i_str < str.length && ofs8 < end8; i_str++) {
             if(i_str & 1) {
                 out_buffer[ofs8] = str.charCodeAt(i_str);
@@ -2897,6 +2897,8 @@ IDEInterface.prototype.get_state = function()
     state[26] = this.data_end;
     state[27] = this.current_atapi_command;
     state[28] = this.buffer;
+    state[29] = this.atapi_sense_key;
+    state[30] = this.atapi_add_sense;
     return state;
 };
 
@@ -2931,6 +2933,8 @@ IDEInterface.prototype.set_state = function(state)
 
     this.data_end = state[26];
     this.current_atapi_command = state[27];
+    this.atapi_sense_key = state[29] || 0;
+    this.atapi_add_sense = state[30] || 0;
 
     this.data16 = new Uint16Array(this.data.buffer);
     this.data32 = new Int32Array(this.data.buffer);

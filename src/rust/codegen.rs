@@ -1,6 +1,6 @@
 use crate::cpu::cpu::{
     tlb_data, FLAG_CARRY, FLAG_OVERFLOW, FLAG_SIGN, FLAG_ZERO, OPSIZE_16, OPSIZE_32, OPSIZE_8,
-    TLB_GLOBAL, TLB_HAS_CODE, TLB_NOT_EXECUTABLE, TLB_NO_USER, TLB_READONLY, TLB_VALID,
+    TLB_GLOBAL, TLB_HAS_CODE, TLB_LARGE, TLB_NOT_EXECUTABLE, TLB_NO_USER, TLB_READONLY, TLB_VALID,
 };
 use crate::cpu::global_pointers;
 use crate::cpu::memory;
@@ -761,6 +761,7 @@ fn gen_safe_read(
             (0xFFF
                 & !TLB_READONLY
                 & !TLB_GLOBAL
+                & !TLB_LARGE
                 & !TLB_NOT_EXECUTABLE
                 & !TLB_HAS_CODE
                 & !(if ctx.cpu.cpl3() { 0 } else { TLB_NO_USER })) as i32,
@@ -908,6 +909,7 @@ pub fn gen_get_phys_eip_plus_mem(ctx: &mut JitContext, address_local: &WasmLocal
             (0xFFF
                 & !TLB_READONLY
                 & !TLB_GLOBAL
+                & !TLB_LARGE
                 & !TLB_HAS_CODE
                 & !(if ctx.cpu.cpl3() { 0 } else { TLB_NO_USER })) as i32,
         );
@@ -995,6 +997,7 @@ fn gen_safe_write(
         ctx.builder.const_i32(
             (0xFFF
                 & !TLB_GLOBAL
+                & !TLB_LARGE
                 & !TLB_NOT_EXECUTABLE
                 & !(if ctx.cpu.cpl3() { 0 } else { TLB_NO_USER })) as i32,
         );
@@ -1160,6 +1163,7 @@ pub fn gen_safe_read_write(
         ctx.builder.const_i32(
             (0xFFF
                 & !TLB_GLOBAL
+                & !TLB_LARGE
                 & !TLB_NOT_EXECUTABLE
                 & !(if ctx.cpu.cpl3() { 0 } else { TLB_NO_USER })) as i32,
         );
@@ -1423,6 +1427,7 @@ fn gen_safe_read_mem64(
         (0xFFF
             & !TLB_READONLY
             & !TLB_GLOBAL
+            & !TLB_LARGE
             & !TLB_NOT_EXECUTABLE
             & !TLB_HAS_CODE
             & !(if ctx.cpu.cpl3() { 0 } else { TLB_NO_USER })) as i32,
@@ -1561,6 +1566,7 @@ fn gen_get_phys_eip_plus_mem_mem64(ctx: &mut JitContext, address_local: &WasmLoc
         (0xFFF
             & !TLB_READONLY
             & !TLB_GLOBAL
+            & !TLB_LARGE
             & !TLB_HAS_CODE
             & !(if ctx.cpu.cpl3() { 0 } else { TLB_NO_USER })) as i32,
     );
@@ -1645,6 +1651,7 @@ fn gen_safe_write_mem64(
     ctx.builder.const_i32(
         (0xFFF
             & !TLB_GLOBAL
+            & !TLB_LARGE
             & !TLB_NOT_EXECUTABLE
             & !(if ctx.cpu.cpl3() { 0 } else { TLB_NO_USER })) as i32,
     );
@@ -1806,6 +1813,7 @@ fn gen_safe_read_write_mem64(
     ctx.builder.const_i32(
         (0xFFF
             & !TLB_GLOBAL
+            & !TLB_LARGE
             & !TLB_NOT_EXECUTABLE
             & !(if ctx.cpu.cpl3() { 0 } else { TLB_NO_USER })) as i32,
     );
@@ -3226,6 +3234,7 @@ pub fn gen_test_le(ctx: &mut JitContext, negate: ConditionNegate) {
 }
 
 pub fn gen_test_loopnz(ctx: &mut JitContext, is_asize_32: bool) {
+    ctx.previous_instruction = Instruction::Other; // ecx has been modified
     gen_test_loop(ctx, is_asize_32);
     ctx.builder.eqz_i32();
     gen_getzf(ctx, ConditionNegate::False);
@@ -3233,6 +3242,7 @@ pub fn gen_test_loopnz(ctx: &mut JitContext, is_asize_32: bool) {
     ctx.builder.eqz_i32();
 }
 pub fn gen_test_loopz(ctx: &mut JitContext, is_asize_32: bool) {
+    ctx.previous_instruction = Instruction::Other; // ecx has been modified
     gen_test_loop(ctx, is_asize_32);
     ctx.builder.eqz_i32();
     gen_getzf(ctx, ConditionNegate::False);
@@ -3352,6 +3362,17 @@ pub fn gen_trigger_gp(ctx: &mut JitContext, error_code: u32) {
     );
     gen_debug_track_jit_exit(ctx.builder, ctx.start_of_current_instruction);
     ctx.builder.br(ctx.exit_with_fault_label);
+}
+
+pub fn gen_condition_fn_negated(ctx: &mut JitContext, condition: u8) {
+    if condition == 0xE0 || condition == 0xE1 {
+        // loopnz and loopz aren't the negation of each other
+        gen_condition_fn(ctx, condition);
+        ctx.builder.eqz_i32();
+    }
+    else {
+        gen_condition_fn(ctx, condition ^ 1)
+    }
 }
 
 pub fn gen_condition_fn(ctx: &mut JitContext, condition: u8) {

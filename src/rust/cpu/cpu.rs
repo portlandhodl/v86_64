@@ -308,6 +308,8 @@ pub const TLB_IN_MAPPED_RANGE: i32 = 1 << 3;
 pub const TLB_GLOBAL: i32 = 1 << 4;
 pub const TLB_HAS_CODE: i32 = 1 << 5;
 pub const TLB_NOT_EXECUTABLE: i32 = 1 << 6;
+/// Part of a 2 MiB or 4 MiB page, which is invalidated as a whole
+pub const TLB_LARGE: i32 = 1 << 7;
 pub const IVT_SIZE: u32 = 0x400;
 pub const CPU_EXCEPTION_DE: i32 = 0;
 pub const CPU_EXCEPTION_DB: i32 = 1;
@@ -716,6 +718,31 @@ pub unsafe fn tlb_invalidate_page(address: u64) {
             tlb_high_evict(idx);
         }
     }
+}
+
+/// Whether a part of a large page has been put into the TLB, by (hashed) 4 MiB region. Only reset
+/// by full_clear_tlb, so that page faults and invlpg rarely need to look for the other parts
+static mut tlb_large_regions: [bool; 0x1000] = [false; 0x1000];
+fn tlb_large_region_index(page: u64) -> usize {
+    let region = canonicalize_address(page << 12) >> 22;
+    (region ^ region >> 12) as usize & 0xFFF
+}
+
+/// Like tlb_invalidate_page, but if the page is part of a large page, invalidate all of it
+pub unsafe fn tlb_invalidate_page_or_large_page(address: u64) {
+    let address = canonicalize_address(address);
+    let page = address >> 12;
+    if tlb_large_regions[tlb_large_region_index(page)] {
+        let large_page_count = if *cr.offset(4) & CR4_PAE != 0 { 0x200 } else { 0x400 };
+        let start = page & !(large_page_count - 1);
+        for p in start..start + large_page_count {
+            if tlb_pick_entry(p << 12) as i32 & TLB_LARGE != 0 {
+                tlb_invalidate_page(p << 12);
+            }
+        }
+    }
+    tlb_invalidate_page(address);
+    *last_virt_eip64 = -1;
 }
 
 // TLB membership list: page numbers can be up to 36 bits (48-bit linear
@@ -3096,8 +3123,9 @@ pub unsafe fn do_page_walk(
 ) -> OrPageFault<u64> {
     let global;
     let mut allow_user = true;
-    // accumulated write permission of upper paging levels (long mode only)
-    let mut allow_write_upper = true;
+    let mut large = false;
+    // accumulated write permission of all paging levels
+    let mut allow_write = true;
     // accumulated NX permission of upper paging levels (long mode only)
     let mut allow_fetch = true;
     // CR2 receives the full linear address on #PF (real hardware stores the
@@ -3178,7 +3206,7 @@ pub unsafe fn do_page_walk(
                 return Err(());
             }
             allow_user &= pml4_entry & (PAGE_TABLE_USER_MASK as u64) != 0;
-            allow_write_upper &= pml4_entry & (PAGE_TABLE_RW_MASK as u64) != 0;
+            allow_write &= pml4_entry & (PAGE_TABLE_RW_MASK as u64) != 0;
             allow_fetch &= pml4_entry & 0x8000_0000_0000_0000u64 == 0;
             if side_effects && pml4_entry & (PAGE_TABLE_ACCESSED_MASK as u64) == 0 {
                 memory::write8(
@@ -3220,7 +3248,7 @@ pub unsafe fn do_page_walk(
                 return Err(());
             }
             allow_user &= pdpt_entry & (PAGE_TABLE_USER_MASK as u64) != 0;
-            allow_write_upper &= pdpt_entry & (PAGE_TABLE_RW_MASK as u64) != 0;
+            allow_write &= pdpt_entry & (PAGE_TABLE_RW_MASK as u64) != 0;
             allow_fetch &= pdpt_entry & 0x8000_0000_0000_0000u64 == 0;
             dbg_assert!(
                 pdpt_entry & (PAGE_TABLE_PSE_MASK as u64) == 0,
@@ -3306,8 +3334,7 @@ pub unsafe fn do_page_walk(
         }
 
         let kernel_write_override = !user && 0 == cr0 & CR0_WP;
-        let mut allow_write = page_dir_entry as i32 & PAGE_TABLE_RW_MASK != 0;
-        allow_write &= allow_write_upper;
+        allow_write &= page_dir_entry as i32 & PAGE_TABLE_RW_MASK != 0;
         allow_user &= page_dir_entry as i32 & PAGE_TABLE_USER_MASK != 0;
         allow_fetch &= page_dir_entry & 0x8000_0000_0000_0000u64 == 0;
 
@@ -3369,7 +3396,8 @@ pub unsafe fn do_page_walk(
             else {
                 (page_dir_entry as u32 & 0xFFC0_0000) as u64 | (addr & 0x3FF000)
             };
-            global = page_dir_entry as i32 & PAGE_TABLE_GLOBAL_MASK == PAGE_TABLE_GLOBAL_MASK
+            global = page_dir_entry as i32 & PAGE_TABLE_GLOBAL_MASK == PAGE_TABLE_GLOBAL_MASK;
+            large = true
         }
         else {
             let (page_table_addr, page_table_entry) = if pae {
@@ -3488,14 +3516,20 @@ pub unsafe fn do_page_walk(
         // address part)
         true
     };
+    // The kernel wrote to a page that is read-only for the user (cr0.wp=0): the entry can't allow
+    // both, so it doesn't allow user accesses. SMEP needs to know about user pages, so with SMEP
+    // the entry doesn't allow writes instead
+    let write_override = for_writing && allow_user && !allow_write;
+    let smep = cr4 & CR4_SMEP != 0;
     // nx_enabled computed at the top of this function
     let info_bits = TLB_VALID
-        | if for_writing { 0 } else { TLB_READONLY }
-        | if allow_user { 0 } else { TLB_NO_USER }
+        | if for_writing && !(write_override && smep) { 0 } else { TLB_READONLY }
+        | if allow_user && (!write_override || smep) { 0 } else { TLB_NO_USER }
         | if is_in_mapped_range { TLB_IN_MAPPED_RANGE } else { 0 }
         | if global && 0 != cr4 & CR4_PGE { TLB_GLOBAL } else { 0 }
         | if has_code { TLB_HAS_CODE } else { 0 }
-        | if nx_enabled && !allow_fetch { TLB_NOT_EXECUTABLE } else { 0 };
+        | if nx_enabled && !allow_fetch { TLB_NOT_EXECUTABLE } else { 0 }
+        | if large { TLB_LARGE } else { 0 };
 
     if side_effects {
         // bake in the host address (the addition with memory::mem8) to save an instruction
@@ -3505,6 +3539,9 @@ pub unsafe fn do_page_walk(
         if info_bits & TLB_GLOBAL == 0 && tlb_pick_entry(addr) as i32 & TLB_GLOBAL != 0 {
             // the page was global, but isn't any more
             valid_tlb_entries_global_count = 0;
+        }
+        if large {
+            tlb_large_regions[tlb_large_region_index(page)] = true;
         }
         tlb_put_entry(addr, tlb_entry);
 
@@ -3535,6 +3572,7 @@ pub unsafe fn full_clear_tlb() {
     }
     valid_tlb_entries_count = 0;
     valid_tlb_entries_global_count = 0;
+    tlb_large_regions = [false; 0x1000];
 
     if cfg!(debug_assertions) && CHECK_TLB_INVARIANTS {
         #[allow(static_mut_refs)]
@@ -3889,7 +3927,7 @@ pub unsafe fn trigger_pagefault_extended(
     *cr.offset(2) = addr as u32 as i32;
     *cr2_64 = addr;
     // invalidate tlb entry
-    tlb_invalidate_page(addr);
+    tlb_invalidate_page_or_large_page(addr);
     let error_code = (user as i32) << 2
         | (write as i32) << 1
         | present as i32
@@ -4523,35 +4561,27 @@ pub unsafe fn update_efer_lma() {
 #[inline(always)]
 pub unsafe fn get_cr3() -> u64 { *cr.offset(3) as u32 as u64 | (*cr3_high as u64) << 32 }
 
-pub unsafe fn set_cr3(mut cr3: u64) {
+pub unsafe fn set_cr3(cr3: u64) {
     if cfg!(debug_assertions) && cr3 > 0x1000000 {
         let pml4e0 = memory::read64s(cr3 & PAE_ENTRY_ADDRESS) as u64;
         let pml4e2 = memory::read64s((cr3 & PAE_ENTRY_ADDRESS) + 16) as u64;
         dbg_log!("cr3 <- {:x} pml4[0]={:x} pml4[2]={:x}", cr3, pml4e0, pml4e2);
     }
-    if *cr.offset(4) & CR4_PAE != 0 {
-        cr3 &= !0b1111;
-        if *efer & EFER_LME == 0 {
-            // 32-bit PAE: CR3 points to the PDPT and the PDPTEs are cached in
-            // the CPU. In long mode (LME set) CR3 points to the PML4 instead
-            // and there is no PDPTE cache.
-            cr3 &= 0xFFFF_FFFF;
-            load_pdpte(cr3);
-        }
-    }
-    else {
-        cr3 &= !0b111111100111 & 0xFFFF_FFFF;
-        dbg_assert!(cr3 & 0xFFF == 0, "TODO");
-    }
     *cr.offset(3) = cr3 as i32;
     *cr3_high = (cr3 >> 32) as u32;
+    if *cr.offset(4) & CR4_PAE != 0 && *cr.offset(0) & CR0_PG != 0 && *efer & EFER_LME == 0 {
+        // 32-bit PAE: CR3 points to the PDPT and the PDPTEs are cached in
+        // the CPU. In long mode (LME set) CR3 points to the PML4 instead
+        // and there is no PDPTE cache.
+        load_pdpte(cr3);
+    }
     clear_tlb();
 }
 
 pub unsafe fn load_pdpte(cr3: u64) {
-    dbg_assert!(cr3 & 0b1111 == 0);
+    let pdpt_addr = cr3 & 0xFFFF_FFE0;
     for i in 0..4 {
-        let mut pdpt_entry = memory::read64s(cr3 + 8 * i as u64) as u64;
+        let mut pdpt_entry = memory::read64s(pdpt_addr + 8 * i as u64) as u64;
         pdpt_entry &= !0b1110_0000_0000;
         // bits 3-4 (PWT/PCD) are cache attributes we don't model
         pdpt_entry &= !0b1_1000u64;
@@ -6899,10 +6929,7 @@ pub fn clear_tlb_code(page: u64) {
     }
 }
 
-pub unsafe fn invlpg(addr: u64) {
-    tlb_invalidate_page(addr);
-    *last_virt_eip64 = -1;
-}
+pub unsafe fn invlpg(addr: u64) { tlb_invalidate_page_or_large_page(addr); }
 
 #[no_mangle]
 pub unsafe fn update_eflags(new_flags: i32) {
@@ -7033,7 +7060,7 @@ unsafe fn trigger_pagefault_nx(addr: u64) {
     }
     *cr.offset(2) = addr as u32 as i32;
     *cr2_64 = addr;
-    tlb_invalidate_page(addr);
+    tlb_invalidate_page_or_large_page(addr);
     // user<<2 | write<<1 | present | instruction fetch
     let error_code = ((*cpl == 3) as i32) << 2 | 1 | 1 << 4;
     *instruction_pointer = *previous_ip;
