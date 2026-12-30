@@ -421,6 +421,11 @@ longmode-tests: build/v86-debug.wasm
 	JIT_THRESHOLD=1 JIT64_MAX_PAGES=3 ./tests/longmode/jumpcache.js
 	JIT_THRESHOLD=1 JIT64_MERGE_SAMPLES=1 JIT64_MERGE_BYTES_PER_SAMPLE=100000000 ./tests/longmode/jumpcache.js
 	JIT_THRESHOLD=1 JIT64_MERGE_SAMPLES=2 JIT64_MERGE_BYTES_PER_SAMPLE=100000000 JIT_MAX_MODULES=80 ./tests/longmode/jumpcache.js
+	./tests/longmode/paging.js
+	DISABLE_JIT=1 ./tests/longmode/paging.js
+	JIT_THRESHOLD=1 ./tests/longmode/paging.js
+	JIT64_CHAINING=0 ./tests/longmode/paging.js
+	JIT64_MAX_PAGES=3 ./tests/longmode/paging.js
 
 jitpagingtests: build/v86-debug.wasm
 	$(MAKE) -C tests/jit-paging test-jit test-jit-smc
