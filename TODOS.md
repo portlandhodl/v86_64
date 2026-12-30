@@ -162,16 +162,19 @@ were both measured slower, because compile time dominates.
   shared slow-path call per module.
 - **Module size.** 64-bit code is compiled one page per module
   (`MAX_PAGES64`), which costs much less compile time than three; jumps
-  between modules go through `jit_jump_cache`. Open: a warm
-  shell loop is about 5-10% slower than with three pages per module. One
-  attempt at compiling hot pages again with three pages fixed that but
-  recompiled far too many pages, so it was slower overall.
-- **Cross-block flag liveness.** Conditions are computed inline if all
-  predecessors of a block end with the same flag-setting instruction
-  (`flags_at_start` in jit.rs), but the commits are still per block. A
-  block-end commit is dead when the next block overwrites the flags before
-  reading them, which needs join-point-aware liveness. imul's cf/of isn't
-  deferred either.
+  between modules go through `jit_jump_cache`. Modules that often continue
+  with each other are compiled again as one (see §4.2). The threshold has to
+  grow with the size of the modules: a fixed number of samples recompiled
+  76% more wasm in awk, which cost more than it saved in short runs.
+- **Branch hints.** Generated modules contain them. Chrome uses them by
+  default, but older versions of Node (22) only with
+  `--experimental-wasm-branch-hinting`, which made repeated workloads about
+  15% faster. Measure with that flag. `v86.wasm` itself has no hints, as
+  rustc can't emit them.
+- **Cross-block flag liveness.** Lazy flags stay in locals across a jump to a
+  block with a single predecessor, and are dropped if that block overwrites
+  them first (`FlagsAfterJump` in jit.rs). Blocks with several predecessors
+  still need a commit in each of these. imul's cf/of isn't deferred either.
 - **Remaining interpreter calls**: mul/div, popf, mov cr, rdtsc,
   vm86-only string ops (`rep`).
   8/16-bit shifts and cli are now native (jit64.rs `gen_shift`,
@@ -255,12 +258,26 @@ Nothing known hits these.
 - Module chaining: modules take the registers as arguments and continue
   through a wasm tail call to the next entry. The 32-bit jit chains the
   same way (`codegen::gen_chain_to_next_module32`, 8 i32 register
-  arguments), with the same guards (hlt, TF/RF, debug, instruction budget)
-  and the flat `tlb_code` lookup only (32-bit linear addresses are below
-  4 GiB).
+  arguments), with the flat `tlb_code` lookup only (32-bit linear addresses
+  are below 4 GiB). It checks hlt, TF/RF, debug and the instruction budget at
+  every jump. The 64-bit jit only checks the budget: `jit64_leave` ends it if
+  the cpu halted or breakpoints or single-stepping were armed.
 - Deferred lazy flags keep last_op1/last_result in function-wide locals and
   commit at observation points: block ends, interpreter calls, and cold
   commits on memory slow paths.
+- The commits at a block end are left out if the only successor that needs the
+  flags can take them over in the locals (`flags_carried_to` in jit.rs).
+- Merging modules: when the instruction budget of a time slice is used up, the
+  exiting module stores its index (`jit_last_module_of_slice`), which samples
+  the jumps between modules at no cost for the code that continues.
+  `jit_sample_module_change` counts them and compiles both modules (and other
+  hot neighbours, up to `MAX_MERGED_PAGES`) as one when there are enough
+  samples for the size of the code (`MERGE_BYTES_PER_SAMPLE`). Jumps between
+  the pages of a module check that the mapping still holds
+  (`gen_page_switch_check64`).
+- Accesses in a block with the same base register and nearby displacements
+  share one look up (`jit64/memgroup.rs`). A group ends at every call into the
+  interpreter, which may change translations.
 - Memory accesses check `cpu::jit_tlb` inline: a small direct-mapped copy of
   the TLB, shared by all modules, with a table per privilege level and
   separate tags for reads and writes. Anything that changes or removes a TLB
@@ -271,7 +288,12 @@ Nothing known hits these.
   (`JIT64_CHAINING=0`, `(10, 0)` for 32-bit chaining, `JIT32_CHAINING=0`),
   `(8, 0)` restores eager flag stores
   (`JIT64_DEFER_FLAGS=0`), and `(9, 0)` disables the data TLB cache
-  (`JIT64_TLB_CACHE=0`). Setting `NATIVE64_SKIP=group,...` at generation time
+  (`JIT64_TLB_CACHE=0`). `(14, n)` sets the span of access groups
+  (`JIT64_GROUP_SPAN`, 0: none), `(15, 0)` commits flags at every block end
+  (`JIT64_CARRY_FLAGS=0`), `(16, n)` and `(17, n)` set the samples needed to
+  merge modules and the maximum number of pages (`JIT64_MERGE_SAMPLES`, 0:
+  never; `JIT64_MAX_MERGED_PAGES`), and `(19, n)` the bytes of wasm per
+  sample. Setting `NATIVE64_SKIP=group,...` at generation time
   falls back to the interpreter for groups of native instructions, which
   helps when bisecting a miscompilation.
 - While debug registers or TF are armed, the CPU runs interpreter-only.

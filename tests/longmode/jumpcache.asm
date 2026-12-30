@@ -7,6 +7,9 @@
 ; Part 2: a sequence of instructions is placed at every offset around the end of a page. The two
 ; pages aren't adjacent in physical memory, and the second one is mapped by the #PF handler.
 ;
+; Part 3: a page that is mapped at two addresses, with different pages after it, and jumps to the
+; next page with a relative jump. Compiled code for both pages must not continue with the wrong one.
+;
 ; Results are stored as qwords at 0x90000; 'K' is written to the serial port when done.
 
 org 0xF0000
@@ -30,6 +33,13 @@ org 0xF0000
 %define SPLIT_PAGE 100
 %define SPLIT_FRAME1 0x2A0000
 %define SPLIT_FRAME2 0x2C0000
+
+; part 3
+%define ALIAS_PAGE1 110
+%define ALIAS_PAGE2 120
+%define ALIAS_FRAMES 0x2D0000        ; the shared page and the two pages after it
+%define ALIAS_ROUNDS 20              ; see jumpcache.js
+%define ALIAS_COUNT 20000
 
 [bits 16]
 start16:
@@ -265,6 +275,39 @@ hot_start:
     mov rax, [abs FAULTS]
     mov [abs RESULTS + 16], rax
     mov qword [abs RESULTS + 24], split_end - split
+
+    ; ======== part 3 ========
+    lea rsi, [abs 0x10000 + alias_first - hot_start]
+    mov edi, ALIAS_FRAMES + FUNCTION
+    mov ecx, alias_first_end - alias_first
+    rep movsb
+    lea rsi, [abs 0x10000 + alias_next - hot_start]
+    mov edi, ALIAS_FRAMES + 0x1000 + FUNCTION
+    mov ecx, alias_next_end - alias_next
+    rep movsb
+    lea rsi, [abs 0x10000 + alias_next - hot_start]
+    mov edi, ALIAS_FRAMES + 0x2000 + FUNCTION
+    mov ecx, alias_next_end - alias_next
+    rep movsb
+    mov dword [abs ALIAS_FRAMES + 0x2000 + FUNCTION + alias_constant - alias_next], 0x3333333
+    mov qword [abs PT + ALIAS_PAGE1*8], ALIAS_FRAMES + 7
+    mov qword [abs PT + ALIAS_PAGE1*8 + 8], ALIAS_FRAMES + 0x1000 + 7
+    mov qword [abs PT + ALIAS_PAGE2*8], ALIAS_FRAMES + 7
+    mov qword [abs PT + ALIAS_PAGE2*8 + 8], ALIAS_FRAMES + 0x2000 + 7
+    mov rsi, cr3
+    mov cr3, rsi
+    xor eax, eax
+    mov ebp, ALIAS_ROUNDS
+.alias:
+    mov rdi, HIGH + ALIAS_PAGE1*0x1000 + FUNCTION
+    mov ecx, ALIAS_COUNT
+    call rdi
+    mov rdi, HIGH + ALIAS_PAGE2*0x1000 + FUNCTION
+    mov ecx, ALIAS_COUNT
+    call rdi
+    dec ebp
+    jnz .alias
+    mov [abs RESULTS + 32], rax
     ret
 
 .run_split:
@@ -302,6 +345,22 @@ split:
     lea rax, [rax + rbx*2 + 0x11]
     ret
 split_end:
+
+alias_first:                         ; copied to the same offset as alias_next, one page before it
+    imul rax, rax, 31
+    inc rax
+    test cl, 1
+    jnz strict near alias_first + 0x1000
+    add rax, 2
+    jmp strict near alias_first + 0x1000
+alias_first_end:
+alias_next:
+    add rax, strict dword 0x1111111
+alias_constant equ $ - 4
+    dec ecx
+    jnz strict near alias_next - 0x1000
+    ret
+alias_next_end:
 hot_end:
 
 ; map the second page of part 2

@@ -25,6 +25,7 @@ use crate::wasmgen::wasm_builder::{Label, WasmBuilder, WasmLocal, WasmLocalI64};
 #[repr(transparent)]
 pub struct WasmTableIndex(u16);
 impl WasmTableIndex {
+    pub fn new(index: u16) -> WasmTableIndex { WasmTableIndex(index) }
     pub fn to_u16(self) -> u16 { self.0 }
 }
 
@@ -82,6 +83,16 @@ static mut MAX_PAGES: u32 = 3;
 // little to gain from larger modules, but they contain code that is also in other modules and take
 // the wasm engine longer to optimise.
 static mut MAX_PAGES64: u32 = 1;
+
+/// 64-bit modules that often continue with each other are compiled again as one module (see
+/// jit_sample_module_change) after at least this many samples of jumps between them. 0 disables this
+static mut MERGE_SAMPLES: u32 = 128;
+/// The number of samples also has to be the size of these modules divided by this: compiling takes
+/// time proportional to it, while every sample stands for the time of about LOOP_COUNTER
+/// instructions, a part of which is saved
+static mut MERGE_BYTES_PER_SAMPLE: u32 = 128;
+/// Maximum number of pages in a module compiled that way
+static mut MAX_MERGED_PAGES: u32 = 4;
 
 static mut JIT_USE_LOOP_SAFETY: bool = true;
 
@@ -228,6 +239,15 @@ impl EntryOffsets {
     fn iter(&self) -> std::slice::Iter<'_, u16> { self.offsets.iter() }
 }
 
+/// A module of 64-bit code
+struct Module64 {
+    /// The pages and their virtual addresses when they were compiled. Some may have been compiled
+    /// again in another module since
+    pages: Vec<(Page, u64)>,
+    /// Size of the wasm module in bytes
+    size: u32,
+}
+
 struct JitState {
     wasm_builder: WasmBuilder,
 
@@ -249,6 +269,9 @@ struct JitState {
     fallback_entry_points: HashMap<Page, EntryOffsets>,
     pages: HashMap<Page, PageInfo>,
     wasm_table_index_free_list: Vec<WasmTableIndex>,
+    modules64: HashMap<WasmTableIndex, Module64>,
+    /// Number of sampled jumps between two modules (in both directions, the lower index first)
+    module_changes: HashMap<(WasmTableIndex, WasmTableIndex), u32>,
     compiling: Option<(WasmTableIndex, CompilingPageState)>,
     #[cfg(debug_assertions)]
     wasm_table_index_to_page: HashMap<WasmTableIndex, HashSet<Page>>,
@@ -470,6 +493,8 @@ impl JitState {
             pages: HashMap::default(),
 
             wasm_table_index_free_list: Vec::from_iter(wasm_table_indices),
+            modules64: HashMap::default(),
+            module_changes: HashMap::default(),
             compiling: None,
 
             #[cfg(debug_assertions)]
@@ -615,6 +640,8 @@ pub struct JitContext<'a> {
     pub dirty_registers64: u16,
     /// 64-bit jit: the (physical) end address of the current basic block
     pub block_end: u64,
+    /// 64-bit jit: memory accesses of the current block that are looked up together
+    pub mem_groups64: crate::jit64::memgroup::MemGroups,
 }
 impl<'a> JitContext<'a> {
     pub fn reg(&self, i: u32) -> WasmLocal {
@@ -752,16 +779,19 @@ pub fn jit_find_cache_entry_in_page64(
     return -1;
 }
 
+/// only_pages: compile exactly these pages, which all have to be pages of entry_points
 fn jit_find_basic_blocks(
     ctx: &mut JitState,
     entry_points: HashSet<u64>,
     cpu: CpuContext,
+    only_pages: Option<&HashSet<Page>>,
 ) -> Vec<BasicBlock> {
     fn follow_jump(
         virt_target: u64,
         ctx: &mut JitState,
         pages: &mut HashSet<Page>,
         page_blacklist: &mut HashSet<Page>,
+        only_pages: Option<&HashSet<Page>>,
         max_pages: u32,
         marked_as_entry: &mut HashSet<u64>,
         to_visit_stack: &mut Vec<u64>,
@@ -782,6 +812,7 @@ fn jit_find_basic_blocks(
 
         if !pages.contains(&phys_page) && pages.len() as u32 == max_pages
             || page_blacklist.contains(&phys_page)
+            || only_pages.map_or(false, |p| !p.contains(&phys_page))
         {
             return None;
         }
@@ -796,9 +827,10 @@ fn jit_find_basic_blocks(
                     None => HashSet::default(),
                 };
 
-                if entry_points
-                    .iter()
-                    .all(|entry_point| existing_entry_points.contains(entry_point))
+                if only_pages.is_none()
+                    && entry_points
+                        .iter()
+                        .all(|entry_point| existing_entry_points.contains(entry_point))
                 {
                     page_blacklist.insert(phys_page);
                     return None;
@@ -841,7 +873,10 @@ fn jit_find_basic_blocks(
     let mut page_blacklist = HashSet::default();
 
     // 16-bit doesn't work correctly, most likely due to instruction pointer wrap-around
-    let max_pages = if cpu.state_flags.is_64() {
+    let max_pages = if let Some(only_pages) = only_pages {
+        only_pages.len() as u32
+    }
+    else if cpu.state_flags.is_64() {
         unsafe { MAX_PAGES64 }
     }
     else if cpu.state_flags.is_32() {
@@ -857,6 +892,7 @@ fn jit_find_basic_blocks(
             ctx,
             &mut pages,
             &mut page_blacklist,
+            only_pages,
             max_pages,
             &mut marked_as_entry,
             &mut to_visit_stack,
@@ -1014,6 +1050,7 @@ fn jit_find_basic_blocks(
                             ctx,
                             &mut pages,
                             &mut page_blacklist,
+                            only_pages,
                             max_pages,
                             &mut marked_as_entry,
                             &mut to_visit_stack,
@@ -1048,6 +1085,7 @@ fn jit_find_basic_blocks(
                             ctx,
                             &mut pages,
                             &mut page_blacklist,
+                            only_pages,
                             max_pages,
                             &mut marked_as_entry,
                             &mut to_visit_stack,
@@ -1226,6 +1264,198 @@ fn jit_analyze_and_generate(
         return;
     }
 
+    let virt_page = virt_entry_point & !0xFFF;
+    let virt_entry_points: HashSet<u64> =
+        entry_points.iter().map(|e| virt_page | *e as u64).collect();
+
+    if state_flags.is_64() && unsafe { MERGE_SAMPLES } != 0 {
+        // keep pages together that have been merged
+        if let Some(module) = ctx
+            .pages
+            .get(&page)
+            .filter(|info| info.state_flags == state_flags)
+            .and_then(|info| ctx.modules64.get(&info.wasm_table_index))
+        {
+            if module.pages.len() > 1 {
+                let mut pages = current_module_pages(ctx, ctx.pages[&page].wasm_table_index);
+                pages.retain(|&(p, _)| p != page);
+                pages.push((page, virt_page));
+                if jit_generate_merged(ctx, &pages, state_flags) {
+                    return;
+                }
+            }
+        }
+    }
+
+    jit_generate(ctx, page, virt_entry_points, cs_offset, state_flags, None)
+}
+
+/// The pages whose current code is in the given module, and their virtual addresses. Leaves out
+/// those that aren't mapped there (any more)
+fn current_module_pages(ctx: &JitState, wasm_table_index: WasmTableIndex) -> Vec<(Page, u64)> {
+    let pages = match ctx.modules64.get(&wasm_table_index) {
+        Some(module) => &module.pages,
+        None => return Vec::new(),
+    };
+    pages
+        .iter()
+        .copied()
+        .filter(|&(page, virt_page)| {
+            ctx.pages
+                .get(&page)
+                .map_or(false, |info| info.wasm_table_index == wasm_table_index)
+                && cpu::translate_address_read_code_no_side_effects(virt_page)
+                    == Ok(page.to_address())
+        })
+        .collect()
+}
+
+/// Compile the given pages (at the given virtual addresses, which have been checked) into one
+/// module. Returns false if that's not possible
+fn jit_generate_merged(
+    ctx: &mut JitState,
+    pages: &Vec<(Page, u64)>,
+    state_flags: CachedStateFlags,
+) -> bool {
+    if pages.len() < 2 || pages.len() as u32 > unsafe { MAX_MERGED_PAGES } {
+        return false;
+    }
+    let mut entry_points = HashSet::default();
+    for &(page, virt_page) in pages {
+        match get_entry_set(ctx, page) {
+            Some(offsets) => entry_points.extend(offsets.iter().map(|&e| virt_page | e as u64)),
+            None => return false,
+        }
+    }
+    let only_pages = pages.iter().map(|&(page, _)| page).collect();
+    jit_generate(
+        ctx,
+        pages[0].0,
+        entry_points,
+        0,
+        state_flags,
+        Some(&only_pages),
+    );
+    true
+}
+
+/// Called with a random sample of the jumps from one 64-bit module to another (the first one after
+/// the instruction budget of do_many_cycles is used up): eip is the target of the jump.
+///
+/// Modules initially consist of one page, which is cheap to compile. Jumps between modules are
+/// slower than those within one, so pages between which many jumps are sampled are compiled again
+/// into the same module.
+pub fn jit_sample_module_change(from: WasmTableIndex, eip: u64, state_flags: CachedStateFlags) {
+    let merge_samples = unsafe { MERGE_SAMPLES };
+    if merge_samples == 0 || !state_flags.is_64() || unsafe { JIT_DISABLED || JIT64_DISABLED } {
+        return;
+    }
+    let phys_address = match cpu::translate_address_read_code_no_side_effects(eip) {
+        Ok(a) => a,
+        Err(()) => return,
+    };
+    let mut ctx = jit_state();
+    let to = match ctx.pages.get(&Page::page_of(phys_address)) {
+        Some(info) if info.state_flags == state_flags => info.wasm_table_index,
+        _ => return,
+    };
+    if from == to {
+        return;
+    }
+    let key = |a: WasmTableIndex, b: WasmTableIndex| {
+        if a.to_u16() < b.to_u16() {
+            (a, b)
+        }
+        else {
+            (b, a)
+        }
+    };
+    let count = ctx.module_changes.entry(key(from, to)).or_insert(0);
+    *count += 1;
+    let count = *count;
+    let samples_needed = |ctx: &JitState, modules: &[WasmTableIndex]| {
+        let size: u32 = modules
+            .iter()
+            .map(|m| ctx.modules64.get(m).map_or(0, |m| m.size))
+            .sum();
+        (size / unsafe { MERGE_BYTES_PER_SAMPLE }).max(merge_samples)
+    };
+    if count < samples_needed(&ctx, &[from, to]) || ctx.compiling.is_some() {
+        return;
+    }
+
+    let mut modules = vec![from, to];
+    let mut pages = current_module_pages(&ctx, from);
+    if pages.is_empty()
+        || pages
+            .iter()
+            .any(|(p, _)| ctx.pages[p].state_flags != state_flags)
+    {
+        // from another address space or privilege level, or freed since
+        ctx.module_changes.remove(&key(from, to));
+        return;
+    }
+    pages.extend(current_module_pages(&ctx, to));
+    if pages.len() as u32 > unsafe { MAX_MERGED_PAGES } {
+        // start again, in case one of the modules becomes smaller
+        ctx.module_changes.remove(&key(from, to));
+        return;
+    }
+
+    // add other modules with many jumps from and to these, which would soon be merged too
+    loop {
+        let mut others: Vec<(u32, WasmTableIndex)> = Vec::new();
+        for (&(a, b), &count) in &ctx.module_changes {
+            let other = match (modules.contains(&a), modules.contains(&b)) {
+                (true, false) => b,
+                (false, true) => a,
+                _ => continue,
+            };
+            match others.iter_mut().find(|(_, o)| *o == other) {
+                Some((c, _)) => *c += count,
+                None => others.push((count, other)),
+            }
+        }
+        others.retain(|&(count, other)| count >= samples_needed(&ctx, &[other]) / 2);
+        others.sort_by_key(|&(count, other)| (std::cmp::Reverse(count), other.to_u16()));
+        let mut added = false;
+        for (_, other) in others {
+            let other_pages = current_module_pages(&ctx, other);
+            if !other_pages.is_empty()
+                && (pages.len() + other_pages.len()) as u32 <= unsafe { MAX_MERGED_PAGES }
+                && other_pages
+                    .iter()
+                    .all(|(p, _)| ctx.pages[p].state_flags == state_flags)
+            {
+                pages.extend(other_pages);
+                modules.push(other);
+                added = true;
+                break;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
+    ctx.module_changes
+        .retain(|(a, b), _| !modules.contains(a) && !modules.contains(b));
+    if jit_generate_merged(&mut ctx, &pages, state_flags) {
+        unsafe { MERGED_MODULES += 1 };
+    }
+}
+
+/// Number of modules compiled by jit_sample_module_change
+static mut MERGED_MODULES: u32 = 0;
+
+fn jit_generate(
+    ctx: &mut JitState,
+    page: Page,
+    entry_points: HashSet<u64>,
+    cs_offset: u32,
+    state_flags: CachedStateFlags,
+    only_pages: Option<&HashSet<Page>>,
+) {
     // XXX: check and remove
     //let old_length = entry_points.len();
     //entry_points.extend(existing_entry_points);
@@ -1247,19 +1477,16 @@ fn jit_analyze_and_generate(
         state_flags,
     };
 
-    dbg_assert!(
-        cpu::translate_address_read_no_side_effects(virt_entry_point).unwrap() == phys_entry_point
-    );
-    let virt_page = virt_entry_point & !0xFFF;
-    let entry_points: HashSet<u64> = entry_points.iter().map(|e| virt_page | *e as u64).collect();
-    let basic_blocks = jit_find_basic_blocks(ctx, entry_points, cpu.clone());
+    let basic_blocks = jit_find_basic_blocks(ctx, entry_points, cpu.clone(), only_pages);
 
     let mut pages = HashSet::default();
+    let mut virt_pages: HashMap<Page, u64> = HashMap::default();
 
     for b in basic_blocks.iter() {
         // Remove this assertion once page-crossing jit is enabled
         dbg_assert!(Page::page_of(b.addr) == Page::page_of(b.end_addr - b.crosses_page as u64));
         pages.insert(Page::page_of(b.addr));
+        virt_pages.insert(Page::page_of(b.addr), b.virt_addr & !0xFFF);
     }
 
     let print = false;
@@ -1369,7 +1596,10 @@ fn jit_analyze_and_generate(
     dbg_assert!(wasm_table_index != WasmTableIndex(0));
 
     dbg_assert!(!pages.is_empty());
-    dbg_assert!(pages.len() <= unsafe { MAX_PAGES.max(MAX_PAGES64) } as usize);
+    dbg_assert!(
+        pages.len()
+            <= only_pages.map_or(unsafe { MAX_PAGES.max(MAX_PAGES64) as usize }, |p| p.len())
+    );
 
     let basic_block_by_addr: HashMap<u64, BasicBlock> =
         basic_blocks.into_iter().map(|b| (b.addr, b)).collect();
@@ -1383,6 +1613,16 @@ fn jit_analyze_and_generate(
         state_flags,
     );
     dbg_assert!(!entries.is_empty());
+
+    if state_flags.is_64() {
+        ctx.modules64.insert(
+            wasm_table_index,
+            Module64 {
+                pages: virt_pages.into_iter().collect(),
+                size: ctx.wasm_builder.get_output_len(),
+            },
+        );
+    }
 
     let mut page_info = HashMap::default();
     for &p in &pages {
@@ -1588,6 +1828,16 @@ pub fn set_tlb_code(
     }
 }
 
+/// What to do with deferred lazy flags at a jump to another block of the module
+#[derive(Copy, Clone, PartialEq)]
+enum FlagsAfterJump {
+    Commit,
+    /// The block overwrites them before anything can read them
+    Drop,
+    /// The block starts with the same deferred flags
+    Carry,
+}
+
 fn jit_generate_module(
     structure: Vec<WasmStructure>,
     basic_blocks: &HashMap<u64, BasicBlock>,
@@ -1680,6 +1930,7 @@ fn jit_generate_module(
         register_locals64,
         dirty_registers64: 0xFFFF,
         block_end: 0,
+        mem_groups64: crate::jit64::memgroup::MemGroups::new(),
     };
 
     let entry_blocks = {
@@ -1754,6 +2005,27 @@ fn jit_generate_module(
     let mut flags_at_start: HashMap<u64, crate::jit64::Flags64> = HashMap::default();
     let mut flags_at_end: HashMap<u64, crate::jit64::Flags64> = HashMap::default();
 
+    // 64-bit jit: the deferred lazy flags that blocks start with. Only for blocks with a single
+    // predecessor, whose jump to it then doesn't commit them (they're usually overwritten).
+    let mut flags_carried_to: HashMap<u64, crate::jit64::DeferredFlags64> = HashMap::default();
+    // Blocks that are entered through a dispatcher or start a loop: the jump to these may leave
+    // the module (loop safety)
+    let mut dispatched_blocks: HashSet<u64> = HashSet::default();
+    if state_flags.is_64() {
+        let mut nodes: Vec<&WasmStructure> = structure.iter().collect();
+        while let Some(node) = nodes.pop() {
+            match node {
+                WasmStructure::BasicBlock(_) => {},
+                WasmStructure::Dispatcher(entries) => dispatched_blocks.extend(entries),
+                WasmStructure::Loop(children) => {
+                    dispatched_blocks.extend(children[0].head());
+                    nodes.extend(children);
+                },
+                WasmStructure::Block(children) => nodes.extend(children),
+            }
+        }
+    }
+
     enum Work {
         WasmStructure(WasmStructure),
         BlockEnd {
@@ -1797,14 +2069,61 @@ fn jit_generate_module(
                         _ => crate::jit64::Flags64::Unknown,
                     }
                 });
+                ctx.jit64_deferred = flags_carried_to.get(&addr).copied();
                 jit_generate_basic_block(ctx, block);
                 flags_at_end.insert(addr, ctx.flags64);
+
+                // What happens to deferred flags when jumping to the given block
+                let flags_after_jump =
+                    |ctx: &JitContext,
+                     carried: &HashMap<u64, crate::jit64::DeferredFlags64>,
+                     target: Option<u64>| {
+                        let target = match target {
+                            Some(t) if Page::page_of(t) == Page::page_of(addr) => t,
+                            _ => return FlagsAfterJump::Commit,
+                        };
+                        if !unsafe { crate::jit64::JIT64_CARRY_FLAGS }
+                            || block.has_sti
+                            || dispatched_blocks.contains(&target)
+                        {
+                            return FlagsAfterJump::Commit;
+                        }
+                        let target_block = basic_blocks.get(&target).unwrap();
+                        if target_block.crosses_page {
+                            return FlagsAfterJump::Commit;
+                        }
+                        if crate::jit64::block_overwrites_flags(ctx, target, target_block.end_addr)
+                        {
+                            return FlagsAfterJump::Drop;
+                        }
+                        if !target_block.is_entry_block
+                            && predecessors.get(&target).map_or(false, |p| p.len() == 1)
+                            && (!flags_at_start.contains_key(&target)
+                                || carried.get(&target) == ctx.jit64_deferred.as_ref())
+                        {
+                            return FlagsAfterJump::Carry;
+                        }
+                        FlagsAfterJump::Commit
+                    };
 
                 // 64-bit jit: commit the deferred lazy flags at the end of the block; the
                 // conditional-jump glue instead commits in gen_condition_fn, after the
                 // condition has been computed from the locals
-                if !matches!(block.ty, BasicBlockType::ConditionalJump { .. }) {
-                    crate::jit64::gen_commit_deferred_flags(ctx);
+                match block.ty {
+                    BasicBlockType::ConditionalJump { .. } => {},
+                    BasicBlockType::Normal {
+                        next_block_addr, ..
+                    } if ctx.jit64_deferred.is_some() => {
+                        match flags_after_jump(ctx, &flags_carried_to, next_block_addr) {
+                            FlagsAfterJump::Commit => crate::jit64::gen_commit_deferred_flags(ctx),
+                            FlagsAfterJump::Drop => ctx.jit64_deferred = None,
+                            FlagsAfterJump::Carry => {
+                                let flags = ctx.jit64_deferred.take().unwrap();
+                                flags_carried_to.insert(next_block_addr.unwrap(), flags);
+                            },
+                        }
+                    },
+                    _ => crate::jit64::gen_commit_deferred_flags(ctx),
                 }
 
                 if block.has_sti {
@@ -2040,16 +2359,74 @@ fn jit_generate_module(
                             BranchNotTaken,
                         }
 
+                        // 64-bit jit: whether the flags are committed on each of the two paths
+                        let mut commit_taken = None;
+                        let mut commit_not_taken = None;
+
                         let mut handle_case = |case: Case, is_first| {
                             // first case generates condition and *has* to branch away,
                             // second case branches unconditionally or falls through
 
                             if is_first {
-                                if case == Case::BranchNotTaken {
-                                    codegen::gen_condition_fn_negated(ctx, condition);
+                                let condition = if case == Case::BranchNotTaken {
+                                    condition ^ 1
+                                }
+                                else {
+                                    condition
+                                };
+                                if state_flags.is_64() {
+                                    crate::jit64::gen_condition_fn_no_commit(ctx, condition);
                                 }
                                 else {
                                     codegen::gen_condition_fn(ctx, condition);
+                                }
+                                if let Some(flags) = ctx.jit64_deferred.take() {
+                                    // the closure needs the state
+                                    ctx.jit64_deferred = Some(flags);
+                                    let taken = flags_after_jump(
+                                        ctx,
+                                        &flags_carried_to,
+                                        next_block_branch_taken_addr,
+                                    );
+                                    let not_taken =
+                                        flags_after_jump(ctx, &flags_carried_to, next_block_addr);
+                                    if taken == FlagsAfterJump::Commit
+                                        && not_taken == FlagsAfterJump::Commit
+                                    {
+                                        // leaves the condition on the stack
+                                        crate::jit64::gen_commit_deferred_flags(ctx);
+                                    }
+                                    else {
+                                        ctx.jit64_deferred = None;
+                                        for (action, target, commit) in [
+                                            (
+                                                taken,
+                                                next_block_branch_taken_addr,
+                                                &mut commit_taken,
+                                            ),
+                                            (not_taken, next_block_addr, &mut commit_not_taken),
+                                        ] {
+                                            match action {
+                                                FlagsAfterJump::Commit => *commit = Some(flags),
+                                                FlagsAfterJump::Drop => {},
+                                                FlagsAfterJump::Carry => {
+                                                    flags_carried_to.insert(target.unwrap(), flags);
+                                                },
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            // stores the flags at the start of this path
+                            let commit = if case == Case::BranchTaken {
+                                commit_taken.take()
+                            }
+                            else {
+                                commit_not_taken.take()
+                            };
+                            if !is_first {
+                                if let Some(flags) = &commit {
+                                    crate::jit64::gen_emit_deferred_flags(ctx, flags);
                                 }
                             }
 
@@ -2065,6 +2442,9 @@ fn jit_generate_module(
                                     dbg_assert!(case == Case::BranchTaken); // currently not possible in other case
                                     if is_first {
                                         ctx.builder.if_i32();
+                                        if let Some(flags) = &commit {
+                                            crate::jit64::gen_emit_deferred_flags(ctx, flags);
+                                        }
                                     }
                                     if jump_offset_is_32 {
                                         codegen::gen_set_eip_low_bits_and_jump_rel(
@@ -2165,6 +2545,18 @@ fn jit_generate_module(
                                             ctx.builder.br(br);
                                             ctx.builder.block_end();
                                         }
+                                        else if commit.is_some()
+                                            && Page::page_of(next_block_addr)
+                                                == Page::page_of(block.addr)
+                                        {
+                                            ctx.builder.if_void();
+                                            crate::jit64::gen_emit_deferred_flags(
+                                                ctx,
+                                                commit.as_ref().unwrap(),
+                                            );
+                                            ctx.builder.br(br);
+                                            ctx.builder.block_end();
+                                        }
                                         else {
                                             ctx.builder.br_if(br);
                                         }
@@ -2187,6 +2579,9 @@ fn jit_generate_module(
                                 // target is outside of this module, update eip and exit
                                 if is_first {
                                     ctx.builder.if_void();
+                                    if let Some(flags) = &commit {
+                                        crate::jit64::gen_emit_deferred_flags(ctx, flags);
+                                    }
                                 }
 
                                 if case == Case::BranchTaken {
@@ -2391,7 +2786,11 @@ fn jit_generate_module(
 
                 if entries.len() == 1 {
                     let addr = entries[0];
-                    codegen::gen_set_eip_low_bits(ctx.builder, addr as i32 & 0xFFF);
+                    // the 64-bit jit only sets eip if it leaves the module
+                    let set_eip_on_exit = state_flags.is_64() && !cfg!(feature = "profiler");
+                    if !set_eip_on_exit {
+                        codegen::gen_set_eip_low_bits(ctx.builder, addr as i32 & 0xFFF);
+                    }
                     profiler::stat_increment(stat::COMPILE_WITH_LOOP_SAFETY);
                     codegen::gen_profiler_stat_increment(ctx.builder, stat::LOOP_SAFETY);
                     if unsafe { JIT_USE_LOOP_SAFETY } {
@@ -2401,6 +2800,12 @@ fn jit_generate_module(
                         if cfg!(feature = "profiler") {
                             ctx.builder.if_void();
                             codegen::gen_debug_track_jit_exit(ctx.builder, addr);
+                            ctx.builder.br(exit_label);
+                            ctx.builder.block_end();
+                        }
+                        else if set_eip_on_exit {
+                            ctx.builder.if_void_unlikely();
+                            codegen::gen_set_eip_low_bits(ctx.builder, addr as i32 & 0xFFF);
                             ctx.builder.br(exit_label);
                             ctx.builder.block_end();
                         }
@@ -2571,7 +2976,7 @@ fn jit_generate_module(
     return entries;
 }
 
-/// ctx.flags64 has to be the state of the flags at the start of the block
+/// ctx.flags64 and ctx.jit64_deferred have to be the state of the flags at the start of the block
 fn jit_generate_basic_block(ctx: &mut JitContext, block: &BasicBlock) {
     let needs_eip_updated = match block.ty {
         BasicBlockType::Exit => true,
@@ -2581,7 +2986,6 @@ fn jit_generate_basic_block(ctx: &mut JitContext, block: &BasicBlock) {
     profiler::stat_increment(stat::COMPILE_BASIC_BLOCK);
 
     let start_addr = block.addr;
-    let last_instruction_addr = block.last_instruction_addr;
     let stop_addr = block.end_addr;
 
     // First iteration of do-while assumes the caller confirms this condition
@@ -2602,9 +3006,6 @@ fn jit_generate_basic_block(ctx: &mut JitContext, block: &BasicBlock) {
     ctx.current_instruction = Instruction::Other;
     ctx.previous_instruction = Instruction::Other;
     ctx.jit64_sse_checked = false;
-    // deferred lazy flags are committed at the end of every block (below and in the
-    // conditional-jump glue), so a block always starts with a clean state
-    dbg_assert!(ctx.jit64_deferred.is_none());
     ctx.dirty_registers64 = 0xFFFF;
     ctx.block_end = stop_addr;
 
@@ -2614,6 +3015,40 @@ fn jit_generate_basic_block(ctx: &mut JitContext, block: &BasicBlock) {
         crate::jit64::gen_interpret_one(ctx, &mut 0);
         return;
     }
+
+    if ctx.cpu.is_64()
+        && unsafe { crate::jit64::memgroup::MAX_GROUP_SPAN != 0 && crate::jit64::JIT64_TLB_CACHE }
+        && !cfg!(feature = "profiler")
+    {
+        // generate the block a second time if memory accesses can be grouped, see memgroup.rs
+        let cpu = ctx.cpu.clone();
+        let flags = ctx.flags64;
+        let deferred = ctx.jit64_deferred;
+        let length = ctx.builder.instruction_body_length();
+        ctx.mem_groups64
+            .start_recording(ctx.builder.nesting_depth());
+        jit_generate_instructions(ctx, block, needs_eip_updated);
+        if ctx.mem_groups64.plan() {
+            ctx.builder.rewind(length);
+            *ctx.cpu = cpu;
+            ctx.flags64 = flags;
+            ctx.jit64_sse_checked = false;
+            ctx.jit64_deferred = deferred;
+            ctx.dirty_registers64 = 0xFFFF;
+            ctx.mem_groups64.start_generating();
+            jit_generate_instructions(ctx, block, needs_eip_updated);
+        }
+        ctx.mem_groups64.finish();
+    }
+    else {
+        jit_generate_instructions(ctx, block, needs_eip_updated);
+    }
+}
+
+fn jit_generate_instructions(ctx: &mut JitContext, block: &BasicBlock, needs_eip_updated: bool) {
+    let start_addr = block.addr;
+    let last_instruction_addr = block.last_instruction_addr;
+    let stop_addr = block.end_addr;
 
     loop {
         let mut instruction = 0;
@@ -2783,6 +3218,10 @@ fn free_wasm_table_index(ctx: &mut JitState, wasm_table_index: WasmTableIndex) {
     ctx.wasm_table_index_to_page.remove(&wasm_table_index);
 
     ctx.wasm_table_index_free_list.push(wasm_table_index);
+    if ctx.modules64.remove(&wasm_table_index).is_some() {
+        ctx.module_changes
+            .retain(|(a, b), _| *a != wasm_table_index && *b != wasm_table_index);
+    }
 
     // It is not strictly necessary to clear the function, but it will fail more predictably if we
     // accidentally use the function and may garbage collect unused modules earlier
@@ -3096,6 +3535,11 @@ pub unsafe fn set_jit_config(index: u32, value: u32) {
         11 => MAX_PAGES64 = value,
         12 => cpu::CHECK_TLB_INVARIANTS = value != 0,
         13 => JIT_MAX_MODULES = value.clamp(1, WASM_TABLE_SIZE - 1),
+        14 => crate::jit64::memgroup::MAX_GROUP_SPAN = value.min(0x800),
+        15 => crate::jit64::JIT64_CARRY_FLAGS = value != 0,
+        16 => MERGE_SAMPLES = value,
+        17 => MAX_MERGED_PAGES = value,
+        19 => MERGE_BYTES_PER_SAMPLE = value.max(1),
         _ => dbg_assert!(false),
     }
 }
@@ -3116,6 +3560,12 @@ pub unsafe fn get_jit_config(index: u32) -> u32 {
         11 => MAX_PAGES64,
         12 => cpu::CHECK_TLB_INVARIANTS as u32,
         13 => JIT_MAX_MODULES,
+        14 => crate::jit64::memgroup::MAX_GROUP_SPAN,
+        15 => crate::jit64::JIT64_CARRY_FLAGS as u32,
+        16 => MERGE_SAMPLES,
+        17 => MAX_MERGED_PAGES,
+        18 => MERGED_MODULES,
+        19 => MERGE_BYTES_PER_SAMPLE,
         _ => 0,
     }
 }

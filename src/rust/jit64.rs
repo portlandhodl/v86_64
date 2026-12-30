@@ -15,6 +15,7 @@
 //! (the interpreter delivers it immediately, see JIT64_EXIT), or wrote to a page containing
 //! compiled code.
 
+pub mod memgroup;
 pub mod sse;
 
 use crate::codegen;
@@ -23,11 +24,13 @@ use crate::cpu::global_pointers;
 use crate::cpu_context::CpuContext;
 use crate::gen;
 use crate::jit::{JitContext, JIT_INSTR_BLOCK_BOUNDARY_FLAG};
+use crate::jit64::memgroup::{Role, SymbolicAddress};
 use crate::prefix::{
     PREFIX_66, PREFIX_67, PREFIX_F2, PREFIX_F3, PREFIX_MASK_REX, PREFIX_MASK_SEGMENT,
     PREFIX_REX_PRESENT, PREFIX_REX_W,
 };
 use crate::regs::{CS, DS, ES, FS, GS, SS};
+use crate::wasmgen::wasm_builder::JIT64_PARAMETER_REGISTERS;
 use crate::wasmgen::wasm_opcodes as op;
 
 /// Set when the interpreter delivers an exception or interrupt, or when a page with compiled
@@ -153,6 +156,25 @@ pub fn gen_modrm_address(ctx: &mut JitContext, m: &Modrm64) {
     }
 }
 
+/// The symbolic value of gen_modrm_offset (with_segment = false) or gen_modrm_address
+fn symbolic_modrm(ctx: &mut JitContext, m: &Modrm64, with_segment: bool) -> SymbolicAddress {
+    let mut segment = 0;
+    if with_segment {
+        let prefix = ctx.cpu.prefixes & PREFIX_MASK_SEGMENT;
+        if prefix == FS as u16 + 1 || prefix == GS as u16 + 1 {
+            segment = prefix;
+        }
+    }
+    let groups = &mut ctx.mem_groups64;
+    if m.rip_relative {
+        let rip = groups.rip_relative((ctx.cpu.eip & 0xFFF) as i64 + m.disp as i64);
+        return groups.combine(Some(rip), None, 0, 0, segment);
+    }
+    let base = m.base.map(|r| groups.register(r));
+    let index = m.index.map(|r| groups.register(r));
+    groups.combine(base, index, m.shift, m.disp as i64, segment)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Native code generation for common integer SSE instructions (66 prefix). These instructions
 // set no flags and don't touch general-purpose registers, so unlike gen_call_wrapper they
@@ -235,8 +257,8 @@ pub fn gen_sse_mov_store(ctx: &mut JitContext, modrm_byte: u8) {
         return;
     }
     let m = decode_modrm(ctx.cpu, modrm_byte);
-    gen_modrm_address(ctx, &m);
-    let addr = ctx.builder.set_new_local_i64();
+    let symbolic = symbolic_modrm(ctx, &m, true);
+    let addr = gen_modrm_address_local(ctx, &m);
     ctx.builder.load_fixed_i64(src_off);
     let lo = ctx.builder.set_new_local_i64();
     gen_safe_write(ctx, 64, &addr, &Val::I64(lo.unsafe_clone()));
@@ -246,6 +268,7 @@ pub fn gen_sse_mov_store(ctx: &mut JitContext, modrm_byte: u8) {
     let addr2 = ctx.builder.set_new_local_i64();
     ctx.builder.load_fixed_i64(src_off + 8);
     let hi = ctx.builder.set_new_local_i64();
+    ctx.mem_groups64.set_address(addr2.idx(), symbolic.add(8));
     gen_safe_write(ctx, 64, &addr2, &Val::I64(hi.unsafe_clone()));
     ctx.builder.free_local_i64(addr);
     ctx.builder.free_local_i64(addr2);
@@ -440,6 +463,8 @@ pub fn gen_string_movs(ctx: &mut JitContext, bits: u32, fallback: &'static str) 
     let size_bytes = (bits / 8) as i32;
     gen_get_reg(ctx, 64, crate::regs::ESI);
     let src = ctx.builder.set_new_local_i64();
+    let symbolic = ctx.mem_groups64.register(crate::regs::ESI);
+    ctx.mem_groups64.set_address(src.idx(), symbolic);
     gen_safe_read(ctx, bits, &src);
     let value = match bits {
         64 => Val::I64(ctx.builder.set_new_local_i64()),
@@ -447,6 +472,8 @@ pub fn gen_string_movs(ctx: &mut JitContext, bits: u32, fallback: &'static str) 
     };
     gen_get_reg(ctx, 64, crate::regs::EDI);
     let dst = ctx.builder.set_new_local_i64();
+    let symbolic = ctx.mem_groups64.register(crate::regs::EDI);
+    ctx.mem_groups64.set_address(dst.idx(), symbolic);
     gen_safe_write(ctx, bits, &dst, &value);
     match value {
         Val::I32(l) => ctx.builder.free_local(l),
@@ -469,6 +496,8 @@ pub fn gen_string_stos(ctx: &mut JitContext, bits: u32, fallback: &'static str) 
     let value = set_new_val(ctx, bits);
     gen_get_reg(ctx, 64, crate::regs::EDI);
     let dst = ctx.builder.set_new_local_i64();
+    let symbolic = ctx.mem_groups64.register(crate::regs::EDI);
+    ctx.mem_groups64.set_address(dst.idx(), symbolic);
     gen_safe_write(ctx, bits, &dst, &value);
     value.free(ctx);
     ctx.builder.free_local_i64(dst);
@@ -484,6 +513,8 @@ pub fn gen_string_lods(ctx: &mut JitContext, bits: u32, fallback: &'static str) 
     let size_bytes = (bits / 8) as i32;
     gen_get_reg(ctx, 64, crate::regs::ESI);
     let src = ctx.builder.set_new_local_i64();
+    let symbolic = ctx.mem_groups64.register(crate::regs::ESI);
+    ctx.mem_groups64.set_address(src.idx(), symbolic);
     gen_safe_read(ctx, bits, &src);
     ctx.builder.free_local_i64(src);
     gen_set_reg_from_stack(ctx, bits, crate::regs::EAX);
@@ -551,6 +582,7 @@ pub unsafe fn jit64_print_profile() {
 fn gen_call_wrapper(ctx: &mut JitContext, name: &str, mem: Option<&Modrm64>, args: &[A]) {
     gen_profile_count(ctx, name);
     gen_commit_deferred_flags(ctx);
+    ctx.mem_groups64.end_groups();
     ctx.flags64 = Flags64::Unknown;
     // the handler may set cr0.ts
     ctx.jit64_sse_checked = false;
@@ -692,6 +724,7 @@ pub fn gen_interpret_one(ctx: &mut JitContext, instr_flags: &mut u32) {
     dbg_assert!(ctx.cpu.is_64());
     gen_profile_count(ctx, "interpret_one");
     gen_commit_deferred_flags(ctx);
+    ctx.mem_groups64.end_groups();
     ctx.flags64 = Flags64::Unknown;
     // the handler may set cr0.ts
     ctx.jit64_sse_checked = false;
@@ -712,6 +745,7 @@ pub fn gen_interpret_one(ctx: &mut JitContext, instr_flags: &mut u32) {
 pub fn jit_instruction(ctx: &mut JitContext, instr_flags: &mut u32) {
     ctx.cpu.prefixes = 0;
     ctx.start_of_current_instruction = ctx.cpu.eip;
+    ctx.mem_groups64.clear_address();
     jit_opcode(ctx, instr_flags);
 }
 
@@ -832,6 +866,7 @@ pub fn instr_8D_jit64(ctx: &mut JitContext, modrm_byte: u8, size: u32) {
         return;
     }
     let m = decode_modrm(ctx.cpu, modrm_byte);
+    let symbolic = symbolic_modrm(ctx, &m, false);
     gen_modrm_offset(ctx, &m);
     if size != 64 {
         ctx.builder.wrap_i64_to_i32();
@@ -841,6 +876,9 @@ pub fn instr_8D_jit64(ctx: &mut JitContext, modrm_byte: u8, size: u32) {
         }
     }
     gen_set_reg_from_stack(ctx, size, r);
+    if size == 64 {
+        ctx.mem_groups64.set_register(r, symbolic);
+    }
 }
 
 /// call rel32: push the return address. The jump itself is generated by the block glue (the
@@ -901,7 +939,7 @@ pub enum Flags64 {
 pub static mut JIT64_DEFER_FLAGS: bool = true;
 
 /// Compile-time part of a deferred lazy-flags state (the values live in FlagLocals64)
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq)]
 pub struct DeferredFlags64 {
     pub bits: u32,
     /// the value last_op_size/flags_changed are committed with (as in the eager code)
@@ -980,7 +1018,7 @@ fn gen_defer_flags(
 
 /// Emit the stores that write a deferred lazy-flag state back to the cpu state in memory.
 /// Stack-neutral and idempotent (only reads the flag locals).
-fn gen_emit_deferred_flags(ctx: &mut JitContext, d: &DeferredFlags64) {
+pub fn gen_emit_deferred_flags(ctx: &mut JitContext, d: &DeferredFlags64) {
     let fl = flag_locals(ctx);
     // last_op_size and flags_changed are adjacent: write both with one store
     ctx.builder.const_i32(global_pointers::last_op_size as i32);
@@ -1163,6 +1201,23 @@ fn gen_condition_from_flags_word(ctx: &mut JitContext, cc: u8) {
         },
         _ => unreachable!(),
     }
+}
+
+/// Whether a jump to another block can leave the deferred flags uncommitted
+pub static mut JIT64_CARRY_FLAGS: bool = true;
+
+/// Like gen_condition_fn, but the lazy flags may stay deferred (in ctx.jit64_deferred): the caller
+/// has to commit them where necessary
+pub fn gen_condition_fn_no_commit(ctx: &mut JitContext, condition: u8) {
+    dbg_assert!(condition & 0xF0 == 0x70 || condition & 0xF0 == 0x80);
+    let cc = condition & 0xF;
+    if gen_condition_inline(ctx, cc & !1) {
+        if cc & 1 != 0 {
+            ctx.builder.eqz_i32();
+        }
+        return;
+    }
+    gen_condition_fn(ctx, condition);
 }
 
 pub fn gen_condition_fn(ctx: &mut JitContext, condition: u8) {
@@ -1525,12 +1580,18 @@ pub unsafe fn jit64_enter(ips: i32, prefixes: i32) {
     }
 }
 
-#[inline]
+/// Not inlined: it's called by all of the (more than 2000) generated wrappers
+#[inline(never)]
 pub unsafe fn jit64_leave() -> i32 {
     *global_pointers::prefixes = 0;
     #[cfg(debug_assertions)]
     {
         cpu::in_jit = true;
+    }
+    if *global_pointers::in_hlt || cpu::debug_mode_active() {
+        // instead of checking this whenever a module continues with the next one: compiled code
+        // only runs while neither is the case, and only handlers can change that
+        cpu::stop_jit_chaining();
     }
     JIT64_EXIT as i32
 }
@@ -1602,10 +1663,11 @@ pub fn gen_chain_to_next_module(ctx: &mut JitContext, reenter_label: Label) {
     };
     use std::mem::{offset_of, size_of};
 
-    // !in_hlt && (int)(jit_chain_instruction_limit - instruction_counter) > 0
-    //     && !debug_mode_active()
-    ctx.builder.load_fixed_u8(global_pointers::in_hlt as u32);
-    ctx.builder.eqz_i32();
+    // (int)(jit_chain_instruction_limit - instruction_counter) > 0
+    // This also covers being halted and breakpoints and single-stepping, which are only checked
+    // by the interpreter: cycle_internal doesn't run compiled code while they are armed (see
+    // cpu::debug_mode_active). They are only armed by instructions run through the interpreter's
+    // handlers (hlt, popf, iret, sysret, mov dr7, ...), and jit64_leave then sets the limit.
     ctx.builder
         .load_fixed_i32(&raw const cpu::jit_chain_instruction_limit as u32);
     ctx.builder
@@ -1613,20 +1675,6 @@ pub fn gen_chain_to_next_module(ctx: &mut JitContext, reenter_label: Label) {
     ctx.builder.sub_i32();
     ctx.builder.const_i32(0);
     ctx.builder.gt_i32();
-    ctx.builder.and_i32();
-    // Breakpoints and single-stepping are only checked by the interpreter: cycle_internal
-    // doesn't run compiled code while they are armed (see cpu::debug_mode_active), so chaining
-    // must not either. They are armed by instructions run through the interpreter's handlers
-    // (popf, iret, sysret, mov dr7, ...), which set JIT64_EXIT to leave the module.
-    ctx.builder.load_fixed_i32(global_pointers::flags as u32);
-    ctx.builder
-        .const_i32(crate::cpu::cpu::FLAG_TRAP | crate::cpu::cpu::FLAG_RF);
-    ctx.builder.and_i32();
-    ctx.builder
-        .load_fixed_u8(&raw const cpu::debug_bp_armed as u32);
-    ctx.builder.or_i32();
-    ctx.builder.eqz_i32();
-    ctx.builder.and_i32();
     // the steady state of a busy guest: chain into the next module (or reenter this
     // one) instead of falling back to the interpreter loop, which only happens when
     // the instruction budget is used up, halted or a debug trap is armed
@@ -1724,8 +1772,8 @@ pub fn gen_chain_to_next_module(ctx: &mut JitContext, reenter_label: Label) {
             ctx.builder.get_local(&target);
             ctx.builder.const_i32(0xFFFF);
             ctx.builder.and_i32();
-            for r in 0..16 {
-                ctx.builder.get_local_i64(&reg_local(ctx, r));
+            for r in JIT64_PARAMETER_REGISTERS {
+                ctx.builder.get_local_i64(&reg_local(ctx, r as u32));
             }
             ctx.builder.get_local(&target);
             ctx.builder.const_i32(16);
@@ -1736,6 +1784,13 @@ pub fn gen_chain_to_next_module(ctx: &mut JitContext, reenter_label: Label) {
         }
         ctx.builder.block_end();
         ctx.builder.free_local(target);
+    }
+    ctx.builder.else_();
+    {
+        ctx.builder
+            .const_i32(&raw mut cpu::jit_last_module_of_slice as i32);
+        ctx.builder.const_i32(ctx.wasm_table_index.to_u16() as i32);
+        ctx.builder.store_aligned_i32(0);
     }
     ctx.builder.block_end();
 }
@@ -1890,7 +1945,9 @@ pub fn gen_get_reg(ctx: &mut JitContext, bits: u32, r: u32) {
 /// Write a value to a register. 32-bit writes zero-extend into the full 64-bit register,
 /// 8- and 16-bit writes leave the other bits unchanged
 pub fn gen_set_reg(ctx: &mut JitContext, bits: u32, r: u32, value: &Val) {
-    ctx.dirty_registers64 |= 1 << (if bits == 8 { reg8(ctx, r).0 } else { r });
+    let full_register = if bits == 8 { reg8(ctx, r).0 } else { r };
+    ctx.dirty_registers64 |= 1 << full_register;
+    ctx.mem_groups64.clobber(full_register);
     match bits {
         8 | 16 => {
             // merge into the register: reg = reg & ~(mask << shift) | (value & mask) << shift
@@ -2132,63 +2189,173 @@ fn gen_lookup(ctx: &mut JitContext, bits: u32, address: &WasmLocalI64, access: A
         },
         _ => None,
     };
+    let is_write = !matches!(access, Access::Read);
 
-    let use_cache = unsafe { JIT64_TLB_CACHE };
-    let entry;
-    if use_cache {
-        const ENTRY_SHIFT: u32 = size_of::<JitTlbEntry>().trailing_zeros();
-        const _: () = assert!(1 << ENTRY_SHIFT == size_of::<JitTlbEntry>());
-        #[allow(static_mut_refs)]
-        let table = unsafe { &raw const jit_tlb[ctx.cpu.cpl3() as usize] } as u32;
+    let depth = ctx.builder.nesting_depth();
+    let role = ctx
+        .mem_groups64
+        .next_access(address.idx(), bits / 8, is_write, depth);
 
-        ctx.builder.get_local_i64(address);
-        ctx.builder.const_i64(12 - ENTRY_SHIFT as i64);
-        ctx.builder.shr_u_i64();
-        ctx.builder.wrap_i64_to_i32();
-        ctx.builder
-            .const_i32(((JIT_TLB_SIZE - 1) << ENTRY_SHIFT) as i32);
-        ctx.builder.and_i32();
-        let slot = ctx.builder.tee_new_local();
-
-        let entry_offset = table + offset_of!(JitTlbEntry, entry) as u32;
-        entry = if cfg!(feature = "mem64") {
-            ctx.builder.load_aligned_i64(entry_offset);
-            Val::I64(ctx.builder.set_new_local_i64())
+    if let Role::Member { group } = role {
+        // the first access of the group has checked this one's page
+        let (group_entry, is_last) = ctx.mem_groups64.use_entry(group);
+        group_entry.get(ctx);
+        let entry = if cfg!(feature = "mem64") {
+            let entry = ctx.builder.tee_new_local_i64();
+            ctx.builder.wrap_i64_to_i32();
+            Val::I64(entry)
         }
         else {
-            ctx.builder.load_aligned_i32(entry_offset);
-            Val::I32(ctx.builder.set_new_local())
+            Val::I32(ctx.builder.tee_new_local())
         };
-
-        ctx.builder.get_local(&slot);
-        ctx.builder.load_aligned_i64(
-            table
-                + match access {
-                    Access::Read => offset_of!(JitTlbEntry, read_tag),
-                    Access::Write(_) | Access::ReadWrite => offset_of!(JitTlbEntry, write_tag),
-                } as u32,
-        );
-        ctx.builder.free_local(slot);
-        // the page of the last byte, so accesses across pages miss
-        ctx.builder.get_local_i64(address);
-        if bits != 8 {
-            ctx.builder.const_i64((bits / 8 - 1) as i64);
-            ctx.builder.add_i64();
+        if is_last {
+            group_entry.free(ctx);
         }
-        ctx.builder.const_i64(!0xFFF);
-        ctx.builder.and_i64();
-        ctx.builder.ne_i64();
+        ctx.builder.const_i32(1);
+        ctx.builder.and_i32();
         ctx.builder.if_void_unlikely();
+        let result = gen_lookup_slow(ctx, bits, address, access, &entry, &scratch);
+        ctx.builder.free_local(result);
+        ctx.builder.block_end();
+        return Lookup { entry, scratch };
     }
-    else {
-        entry = if cfg!(feature = "mem64") {
+
+    if !unsafe { JIT64_TLB_CACHE } {
+        let entry = if cfg!(feature = "mem64") {
             Val::I64(ctx.builder.new_local_i64())
         }
         else {
             Val::I32(ctx.builder.new_local())
         };
+        let result = gen_lookup_slow(ctx, bits, address, access, &entry, &scratch);
+        ctx.builder.free_local(result);
+        return Lookup { entry, scratch };
     }
 
+    // the bytes to check, relative to the address
+    let (first, last, check_write) = match role {
+        Role::Head { group, first, last } => (first, last, ctx.mem_groups64.group(group).write),
+        _ => (0, bits as i64 / 8 - 1, is_write),
+    };
+
+    const ENTRY_SHIFT: u32 = size_of::<JitTlbEntry>().trailing_zeros();
+    const _: () = assert!(1 << ENTRY_SHIFT == size_of::<JitTlbEntry>());
+    #[allow(static_mut_refs)]
+    let table = unsafe { &raw const jit_tlb[ctx.cpu.cpl3() as usize] } as u32;
+
+    // the slot of the first byte's page
+    gen_address_plus(ctx, address, first);
+    ctx.builder.const_i64(12 - ENTRY_SHIFT as i64);
+    ctx.builder.shr_u_i64();
+    ctx.builder.wrap_i64_to_i32();
+    ctx.builder
+        .const_i32(((JIT_TLB_SIZE - 1) << ENTRY_SHIFT) as i32);
+    ctx.builder.and_i32();
+    let slot = ctx.builder.tee_new_local();
+
+    let entry_offset = table + offset_of!(JitTlbEntry, entry) as u32;
+    let entry = if cfg!(feature = "mem64") {
+        ctx.builder.load_aligned_i64(entry_offset);
+        Val::I64(ctx.builder.set_new_local_i64())
+    }
+    else {
+        ctx.builder.load_aligned_i32(entry_offset);
+        Val::I32(ctx.builder.set_new_local())
+    };
+    let group_entry = match role {
+        Role::Head { .. } => {
+            entry.get(ctx);
+            Some(set_new_val(
+                ctx,
+                if cfg!(feature = "mem64") { 64 } else { 32 },
+            ))
+        },
+        _ => None,
+    };
+
+    ctx.builder.get_local(&slot);
+    ctx.builder.load_aligned_i64(
+        table
+            + if check_write {
+                offset_of!(JitTlbEntry, write_tag)
+            }
+            else {
+                offset_of!(JitTlbEntry, read_tag)
+            } as u32,
+    );
+    ctx.builder.free_local(slot);
+    // must be the page of the last byte, so accesses across pages miss (the slots of neighbouring
+    // pages are different)
+    gen_address_plus(ctx, address, last);
+    ctx.builder.const_i64(!0xFFF);
+    ctx.builder.and_i64();
+    ctx.builder.ne_i64();
+    ctx.builder.if_void_unlikely();
+    let result = gen_lookup_slow(ctx, bits, address, access, &entry, &scratch);
+    if let Some(group_entry) = &group_entry {
+        // The rest of the group can use the entry if it's from the tlb, allows the group's
+        // accesses, and the group doesn't cross a page
+        let push = |ctx: &mut JitContext, x: i32| {
+            if cfg!(feature = "mem64") {
+                ctx.builder.const_i64(x as i64);
+            }
+            else {
+                ctx.builder.const_i32(x);
+            }
+        };
+        if is_write || !check_write {
+            push(ctx, 1);
+            entry.get(ctx);
+            // crosses a page || !(result & TLB_VALID)
+            gen_address_plus(ctx, address, first);
+            gen_address_plus(ctx, address, last);
+            ctx.builder.xor_i64();
+            ctx.builder.const_i64(!0xFFF);
+            ctx.builder.and_i64();
+            ctx.builder.eqz_i64();
+            ctx.builder.eqz_i32();
+            ctx.builder.get_local(&result);
+            ctx.builder.const_i32(TLB_VALID);
+            ctx.builder.and_i32();
+            ctx.builder.eqz_i32();
+            ctx.builder.or_i32();
+            ctx.builder.select();
+        }
+        else {
+            push(ctx, 1);
+        }
+        match group_entry {
+            Val::I32(l) => ctx.builder.set_local(l),
+            Val::I64(l) => ctx.builder.set_local_i64(l),
+        }
+    }
+    ctx.builder.free_local(result);
+    ctx.builder.block_end();
+
+    if let Role::Head { group, .. } = role {
+        ctx.mem_groups64.group(group).entry = group_entry;
+    }
+    Lookup { entry, scratch }
+}
+
+fn gen_address_plus(ctx: &mut JitContext, address: &WasmLocalI64, offset: i64) {
+    ctx.builder.get_local_i64(address);
+    if offset != 0 {
+        ctx.builder.const_i64(offset);
+        ctx.builder.add_i64();
+    }
+}
+
+/// Look up the page of a memory access in the runtime. Sets entry and scratch (see Lookup),
+/// returns the flags of the tlb entry: TLB_VALID is only set if the entry is one of the tlb
+fn gen_lookup_slow(
+    ctx: &mut JitContext,
+    bits: u32,
+    address: &WasmLocalI64,
+    access: Access,
+    entry: &Val,
+    scratch: &Option<WasmLocal>,
+) -> WasmLocal {
     ctx.builder.get_local_i64(address);
     match access {
         Access::Read => {
@@ -2243,14 +2410,14 @@ fn gen_lookup(ctx: &mut JitContext, bits: u32, address: &WasmLocalI64, access: A
         ctx.builder.wrap_i64_to_i32();
         ctx.builder.set_local(&result);
     }
-    if let Some(scratch) = &scratch {
+    if let Some(scratch) = scratch {
         ctx.builder.get_local(&result);
         ctx.builder.const_i32(TLB_VALID);
         ctx.builder.and_i32();
         ctx.builder.eqz_i32();
         ctx.builder.set_local(scratch);
     }
-    match &entry {
+    match entry {
         #[cfg(feature = "mem64")]
         Val::I64(entry) => {
             codegen::gen_load_slow_entry(ctx);
@@ -2267,12 +2434,7 @@ fn gen_lookup(ctx: &mut JitContext, bits: u32, address: &WasmLocalI64, access: A
         #[cfg(not(feature = "mem64"))]
         Val::I64(_) => dbg_assert!(false),
     }
-    ctx.builder.free_local(result);
-
-    if use_cache {
-        ctx.builder.block_end();
-    }
-    Lookup { entry, scratch }
+    result
 }
 
 /// Read from memory, push the value (i32 zero-extended for up to 32 bits, i64 for 64 bits)
@@ -2360,7 +2522,10 @@ pub fn gen_safe_read_write(
 /// Compute the address of a memory operand into a new local
 pub fn gen_modrm_address_local(ctx: &mut JitContext, m: &Modrm64) -> WasmLocalI64 {
     gen_modrm_address(ctx, m);
-    ctx.builder.set_new_local_i64()
+    let local = ctx.builder.set_new_local_i64();
+    let symbolic = symbolic_modrm(ctx, m, true);
+    ctx.mem_groups64.set_address(local.idx(), symbolic);
+    local
 }
 
 // Lazy flags (see cpu/arith.rs: add/sub use last_op1 and last_result, logical operations only
@@ -2556,6 +2721,18 @@ pub fn gen_alu(ctx: &mut JitContext, op: u32, bits: u32, dst: Opnd, src: Opnd) {
         _ => false,
     };
     dbg_assert!(!src_is_mem || !matches!(dst, Opnd::Mem(_)));
+    let symbolic_result = match (&dst, &src) {
+        (&Opnd::Reg(r), &Opnd::Imm(x)) if bits == 64 && op == OP_ADD => {
+            Some(ctx.mem_groups64.register(r).add(x))
+        },
+        (&Opnd::Reg(r), &Opnd::Imm(x)) if bits == 64 && op == OP_SUB => {
+            Some(ctx.mem_groups64.register(r).add(x.wrapping_neg()))
+        },
+        (&Opnd::Reg(_), &Opnd::Reg(r)) if bits == 64 && op == OP_MOV => {
+            Some(ctx.mem_groups64.register(r))
+        },
+        _ => None,
+    };
     gen_get_operand(ctx, bits, &src);
     let src = set_new_val(ctx, bits);
 
@@ -2573,6 +2750,9 @@ pub fn gen_alu(ctx: &mut JitContext, op: u32, bits: u32, dst: Opnd, src: Opnd) {
                 }
                 result.free(ctx);
                 op1.free(ctx);
+            }
+            if let Some(symbolic) = symbolic_result {
+                ctx.mem_groups64.set_register(r, symbolic);
             }
         },
         Opnd::Mem(m) => {
@@ -2760,9 +2940,12 @@ pub fn gen_push64_value(ctx: &mut JitContext, value: &Val) {
     ctx.builder.const_i64(8);
     ctx.builder.sub_i64();
     let new_rsp = ctx.builder.set_new_local_i64();
+    let symbolic = ctx.mem_groups64.register(crate::regs::ESP).add(-8);
+    ctx.mem_groups64.set_address(new_rsp.idx(), symbolic);
     gen_safe_write(ctx, 64, &new_rsp, value);
     let new_rsp = Val::I64(new_rsp);
     gen_set_reg(ctx, 64, crate::regs::ESP, &new_rsp);
+    ctx.mem_groups64.set_register(crate::regs::ESP, symbolic);
     new_rsp.free(ctx);
 }
 
@@ -2770,6 +2953,8 @@ pub fn gen_push64_value(ctx: &mut JitContext, value: &Val) {
 pub fn gen_pop64(ctx: &mut JitContext, r: u32) {
     gen_get_reg(ctx, 64, crate::regs::ESP);
     let rsp = ctx.builder.set_new_local_i64();
+    let symbolic = ctx.mem_groups64.register(crate::regs::ESP);
+    ctx.mem_groups64.set_address(rsp.idx(), symbolic);
     gen_safe_read(ctx, 64, &rsp);
     let value = set_new_val(ctx, 64);
     ctx.builder.get_local_i64(&rsp);
@@ -2777,6 +2962,8 @@ pub fn gen_pop64(ctx: &mut JitContext, r: u32) {
     ctx.builder.add_i64();
     ctx.builder.free_local_i64(rsp);
     gen_set_reg_from_stack(ctx, 64, crate::regs::ESP);
+    ctx.mem_groups64
+        .set_register(crate::regs::ESP, symbolic.add(8));
     gen_set_reg(ctx, 64, r, &value);
     value.free(ctx);
 }
@@ -2785,6 +2972,8 @@ pub fn gen_pop64(ctx: &mut JitContext, r: u32) {
 pub fn gen_ret64(ctx: &mut JitContext, imm16: u32) {
     gen_get_reg(ctx, 64, crate::regs::ESP);
     let rsp = ctx.builder.set_new_local_i64();
+    let symbolic = ctx.mem_groups64.register(crate::regs::ESP);
+    ctx.mem_groups64.set_address(rsp.idx(), symbolic);
     gen_safe_read(ctx, 64, &rsp);
     let target = ctx.builder.set_new_local_i64();
     ctx.builder.get_local_i64(&rsp);
@@ -3437,9 +3626,18 @@ pub fn gen_xchg(ctx: &mut JitContext, bits: u32, r: u32, other: Opnd) {
 /// flags before anything reads them. Looks at a few instructions, skipping those that neither
 /// read nor write flags.
 fn next_instructions_overwrite_flags(ctx: &JitContext) -> bool {
+    instructions_overwrite_flags(ctx.cpu.clone(), ctx.block_end)
+}
+/// Same for the instructions from start to end
+pub fn block_overwrites_flags(ctx: &JitContext, start: u64, end: u64) -> bool {
     let mut cpu = ctx.cpu.clone();
+    cpu.eip = start;
+    cpu.prefixes = 0;
+    instructions_overwrite_flags(cpu, end)
+}
+fn instructions_overwrite_flags(mut cpu: CpuContext, end: u64) -> bool {
     for _ in 0..4 {
-        if cpu.eip >= ctx.block_end {
+        if cpu.eip >= end {
             return false;
         }
         let start = cpu.eip;
@@ -3493,7 +3691,7 @@ fn next_instructions_overwrite_flags(ctx: &JitContext) -> bool {
             return false;
         }
         // skip the rest of the instruction
-        let mut analysis_cpu = ctx.cpu.clone();
+        let mut analysis_cpu = cpu.clone();
         analysis_cpu.eip = start;
         analysis_cpu.prefixes = 0;
         let _ = crate::analysis::analyze_step(&mut analysis_cpu);

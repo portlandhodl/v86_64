@@ -203,6 +203,9 @@ const expected = [
     0x180824n,           // 167: read-modify-write across pages
     0x602F2BB826CA32DCn, // 168: flags after a conditional jump to the next instruction
     0x098EDAEFEE1C66D1n, // 169: conditions in later blocks than the instruction that sets the flags
+    0xF14C70CD32E043B5n, // 170: page faults in a series of accesses with the same base register
+    0x1582978n,          // 171: remapping a page between two such accesses, flags that are live in a loop
+    0x1A1B12B7A4BE0759n, // 172: write to a read-only page after reads, base register changed by an instruction
 ];
 
 const emulator = new V86({
@@ -237,6 +240,25 @@ if(process.env.JIT64_MAX_PAGES)
     emulator.bus.register("emulator-started", () => {
         emulator.v86.cpu.wm.exports["set_jit_config"](11, +process.env.JIT64_MAX_PAGES);
     });
+}
+
+// JIT64_MERGE_SAMPLES=<n>: compile modules again as one after n sampled jumps between them (0: never)
+// JIT64_MERGE_BYTES_PER_SAMPLE=<n>: also require a sample for every n bytes of these modules (a large
+// value allows merging large modules after a few samples)
+// JIT64_MAX_MERGED_PAGES=<n>: up to this many pages
+// JIT64_GROUP_SPAN=<n>: look up the page of memory accesses within n bytes together (0: never)
+// JIT64_CARRY_FLAGS=0: write the lazy flags to memory at the end of every block
+for(const [name, index] of [
+    ["JIT64_MERGE_SAMPLES", 16], ["JIT64_MERGE_BYTES_PER_SAMPLE", 19], ["JIT64_MAX_MERGED_PAGES", 17],
+    ["JIT64_GROUP_SPAN", 14], ["JIT64_CARRY_FLAGS", 15],
+])
+{
+    if(process.env[name])
+    {
+        emulator.bus.register("emulator-started", () => {
+            emulator.v86.cpu.wm.exports["set_jit_config"](index, +process.env[name]);
+        });
+    }
 }
 
 // JIT_THRESHOLD=<n>: compile code after n executed instructions instead of the default
@@ -275,6 +297,12 @@ emulator.add_listener("serial0-output-byte", function(byte)
         return;
     }
     clearTimeout(timeout);
+    const merged_modules = emulator.v86.cpu.wm.exports["get_jit_config"](18);
+    console.log(`merged modules: ${merged_modules}`);
+    if(+process.env.JIT64_MERGE_SAMPLES && !merged_modules)
+    {
+        throw new Error("No modules were merged");
+    }
 
     const data = emulator.read_memory(0x90000, expected.length * 8);
     const view = new BigUint64Array(data.buffer, data.byteOffset, expected.length);

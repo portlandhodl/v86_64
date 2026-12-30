@@ -106,6 +106,11 @@ pub enum BranchHint {
     Likely,
 }
 
+/// The guest registers in parameters 1 to 16 of a module for 64-bit code. Engines pass the first
+/// parameters in processor registers, so the most used ones come first: rax, rsp, rdi, rsi, ...
+pub const JIT64_PARAMETER_REGISTERS: [u8; 16] =
+    [0, 4, 7, 6, 2, 1, 3, 5, 8, 9, 10, 11, 12, 13, 14, 15];
+
 pub struct WasmBuilder {
     output: Vec<u8>,
     instruction_body: Vec<u8>,
@@ -667,11 +672,16 @@ impl WasmBuilder {
     /// The parameter holding register r of a module for 64-bit code
     pub fn arg_local_reg64(&self, r: u32) -> WasmLocalI64 {
         dbg_assert!(self.arg_count == WASM_MODULE_ARGUMENT_COUNT_JIT64 && r < 16);
-        WasmLocalI64(1 + r as u8)
+        let i = JIT64_PARAMETER_REGISTERS
+            .iter()
+            .position(|&x| x as u32 == r)
+            .unwrap();
+        WasmLocalI64(1 + i as u8)
     }
 
     /// Tail call of the module function in the table at the index on top of the stack, with
-    /// the arguments below it (the initial state and the 16 registers)
+    /// the arguments below it (the initial state and the registers as in
+    /// JIT64_PARAMETER_REGISTERS)
     pub fn return_call_indirect_jit64(&mut self) {
         dbg_assert!(self.import_function_table);
         self.instruction_body.push(op::OP_RETURNCALLINDIRECT);
@@ -1450,6 +1460,22 @@ impl WasmBuilder {
     pub fn unreachable(&mut self) { self.instruction_body.push(op::OP_UNREACHABLE) }
 
     pub fn instruction_body_length(&self) -> u32 { self.instruction_body.len() as u32 }
+
+    /// Number of blocks, loops and ifs that the current position is in
+    pub fn nesting_depth(&self) -> usize { self.label_stack.len() }
+
+    /// Remove the code generated since instruction_body_length returned the given length. All
+    /// locals allocated since have to be free and all blocks closed
+    pub fn rewind(&mut self, instruction_body_length: u32) {
+        self.instruction_body
+            .truncate(instruction_body_length as usize);
+        while let Some(&(offset, _)) = self.branch_hints.last() {
+            if offset < instruction_body_length {
+                break;
+            }
+            self.branch_hints.pop();
+        }
+    }
 }
 
 #[cfg(test)]
