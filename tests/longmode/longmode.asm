@@ -1798,6 +1798,8 @@ t168_done:
     jmp t169
 t169_done:
     mov [r15 + 169*8], rbx
+    jmp t170                         ; tests 170 and 171, out of line too
+t170_done:
 
     ; ======== test 151/152: compatibility-mode code entered from the jit cache after 64-bit
     ; code above 4 GiB (out of line: it needs pages of its own) ========
@@ -2226,6 +2228,213 @@ t169_run:
     dec edi
     jnz t169_loop
     jmp t169_done
+
+    ; ======== test 170: page faults at every access of a series with the same base register, which
+    ; crosses into a page that is present, not present or read-only. The handler hashes the
+    ; address, error code, rip, flags and registers ========
+t170:
+    mov rax, [abs 0x6000 + 14*16]    ; use another #PF handler
+    mov [rel t170_idt], rax
+    mov eax, t170_pf
+    mov [abs 0x6000 + 14*16], ax
+    shr eax, 16
+    mov [abs 0x6000 + 14*16 + 6], ax
+    mov rax, cr0
+    or eax, 0x10000                  ; cr0.wp
+    mov cr0, rax
+    xor ebx, ebx
+    xor ebp, ebp                     ; number of page faults
+    mov edi, 9000
+t170_loop:
+    xor edx, edx
+    mov eax, edi
+    mov ecx, 3
+    div ecx                          ; edx = 0: present, 1: not present, 2: read-only
+    mov ecx, [rdx*4 + t170_entries]
+    mov [abs 0x5008], ecx
+    invlpg [abs 0x40200000]
+    mov r8d, eax
+    and r8d, 15                      ; the page starts at the r8'th qword of the series (if < 10)
+    neg r8
+    lea r9, [r8*8 + 0x40200000]
+    test eax, 16
+    jz t170_aligned
+    sub r9, 3                        ; one of the accesses is partly in the page
+t170_aligned:
+    lea esi, [rdi*8 + rdi]
+    cmp esi, 40000                   ; these flags are live until setc
+    jz t170_equal
+    mov rax, [r9 + 16]               ; the first access isn't the one with the lowest address
+    mov [r9 + 24], rdi
+    mov rdx, [r9]
+    lea rax, [rax + rdx*2]
+    jo t170_equal
+    movzx edx, byte [r9 + 15]
+    lea rax, [rax + rdx*4]
+    mov [r9 + 32], rax
+    mov edx, [r9 + 44]
+    movdqu xmm1, [r9 + 24]
+    movdqu [r9 + 48], xmm1
+    mov [r9 + 64], dl
+    mov r10, [r9 + 72]
+    setc cl
+    setbe ch
+    movzx ecx, cx
+    lea rax, [rax + r10]
+    lea rax, [rax + rcx*8]
+    imul rbx, rbx, 31
+    add rbx, rax
+    add qword [r9 + 8], 3            ; read-modify-write
+    sub dword [r9 + 40], 5
+    setc cl
+    xor [r9 + 56], cl
+    imul rbx, rbx, 31
+    add rbx, [r9 + 8]
+    ; the same with rsp
+    mov r11, rsp
+    lea rsp, [r9 + 48]
+    cmp edi, 4000
+    push rax
+    push rdi
+    push rbx
+    pop rcx
+    pop rdx
+    pop r10
+    setc al
+    mov rsp, r11
+    lea rcx, [rcx + rdx*2]
+    lea rcx, [rcx + r10*4]
+    add rcx, rax
+    imul rbx, rbx, 31
+    add rbx, rcx
+t170_equal:
+    dec edi
+    jnz t170_loop
+    imul rbx, rbx, 31
+    add rbx, rbp
+    mov [r15 + 170*8], rbx
+
+    ; ======== test 171: remapping the page between two accesses with the same base register without
+    ; a jump, and a carry flag that is live throughout a long loop ========
+    mov dword [abs 0x5008], 0xA00087
+    mov qword [abs 0xA00300], 1
+    mov qword [abs 0xA00308], 2
+    mov qword [abs 0xC00300], 3
+    mov qword [abs 0xC00308], 4
+    mov r9d, 0x40200300
+    xor ebx, ebx
+    mov edi, 3000
+t171_loop:
+    mov dword [abs 0x5008], 0xA00087
+    invlpg [r9]
+    mov rax, [r9]                    ; 1
+    mov rcx, [r9 + 8]                ; 2
+    mov dword [abs 0x5008], 0xC00087
+    invlpg [r9]
+    mov rdx, [r9 + 8]                ; 4
+    mov rsi, [r9]                    ; 3
+    lea rax, [rax + rcx*8]
+    lea rdx, [rdx + rsi*8]
+    shl rdx, 8
+    add rbx, rax
+    add rbx, rdx
+    dec edi
+    jnz t171_loop
+    mov edi, 1000000                 ; long enough to leave the loop when the time slice ends
+    xor ecx, ecx
+    cmp ecx, 1                       ; cf=1
+t171_loop2:
+    setc cl
+    lea rbx, [rbx + rcx]
+    dec edi
+    jnz t171_loop2
+    mov [r15 + 171*8], rbx
+
+    ; ======== test 172: a write to a read-only page after reads with the same base register that
+    ; succeed, and a register changed by an instruction between two accesses that use it ========
+    mov dword [abs 0x5008], 0xA00087
+    invlpg [r9]
+    mov qword [abs 0xA01308], 5
+    mov qword [abs 0xA00508], 7
+    xor ebx, ebx
+    xor ebp, ebp
+    mov edi, 3000
+t172_loop:
+    mov dword [abs 0x5008], 0xA00085
+    invlpg [r9]
+    mov rax, [r9]                    ; the first access of a page takes the slow path
+    mov rax, [r9 + 16]
+    test edi, edi
+    jz t172_done                     ; never: start a new block
+    mov rcx, [r9 + 32]
+    mov [r9 + 24], rdi               ; #PF
+    mov rdx, [r9 + 24]
+    add rbx, rdx
+    imul rbx, rbx, 31
+    dec edi
+    jnz t172_loop
+t172_done:
+    ; without invlpg, so that the look up of the first succeeds. Long enough that the interpreter
+    ; leaves the loop for compiled code
+    mov edi, 200000
+t172_loop2:
+    mov eax, 0x40200500
+    xor edx, edx
+    mov ecx, 1
+    div rcx                          ; run by the interpreter: rax = 0x40200500
+    mov rsi, [rax + 8]               ; 7
+    mov edx, 0x500980
+    mov rcx, 1 << 63
+    div rcx                          ; rax = 0xA01300, which is mapped differently
+    mov r10, [rax + 8]               ; 5
+    lea rsi, [rsi + r10*8]
+    imul rbx, rbx, 31
+    add rbx, rsi
+    dec edi
+    jnz t172_loop2
+    imul rbx, rbx, 31
+    add rbx, rbp                     ; 3000 page faults
+    mov [r15 + 172*8], rbx
+
+    mov dword [abs 0x5008], 0xC00087
+    invlpg [abs 0x40200000]
+    mov rax, cr0
+    and eax, ~0x10000
+    mov cr0, rax
+    mov rax, [rel t170_idt]
+    mov [abs 0x6000 + 14*16], rax
+    jmp t170_done
+
+t170_pf:
+    push rax
+    push rcx
+    imul rbx, rbx, 31
+    add rbx, rax
+    imul rbx, rbx, 31
+    add rbx, rdx
+    mov rax, cr2
+    imul rbx, rbx, 31
+    add rbx, rax
+    mov rax, [rsp + 16]              ; error code
+    imul rbx, rbx, 31
+    add rbx, rax
+    mov rax, [rsp + 24]              ; rip
+    sub rax, t170
+    imul rbx, rbx, 31
+    add rbx, rax
+    mov rax, [rsp + 40]              ; rflags
+    imul rbx, rbx, 31
+    add rbx, rax
+    inc ebp
+    mov dword [abs 0x5008], 0xA00087
+    invlpg [abs 0x40200000]
+    pop rcx
+    pop rax
+    add rsp, 8
+    iretq
+align 8
+t170_idt: dq 0
+t170_entries: dd 0xA00087, 0, 0xA00085
 
 [bits 16]
     ; reset vector at file offset 0xFFF0

@@ -3708,7 +3708,7 @@ pub static mut in_cpu_execution: bool = false;
 pub static mut irq_check_pending: bool = false;
 
 /// Make compiled 64-bit code return to cycle_internal at its next chaining point
-unsafe fn stop_jit_chaining() { jit_chain_instruction_limit = *instruction_counter; }
+pub unsafe fn stop_jit_chaining() { jit_chain_instruction_limit = *instruction_counter; }
 
 /// handle_irqs for callers that may run in the middle of an instruction:
 /// delivering the interrupt there would push a stale rip and switch stacks
@@ -5344,6 +5344,9 @@ pub static mut jit_chain_instruction_limit: u32 = 0;
 /// The end of the current do_many_cycles_native slice: jit_chain_instruction_limit is reset to
 /// this after a deferred interrupt check, so stop_jit_chaining only breaks the current chain
 pub static mut jit_chain_slice_limit: u32 = 0;
+/// The 64-bit module that left compiled code last because jit_chain_instruction_limit was reached,
+/// 0 if none did in the current do_many_cycles_native slice
+pub static mut jit_last_module_of_slice: u32 = 0;
 
 pub unsafe fn do_many_cycles_native() {
     profiler::stat_increment(stat::DO_MANY_CYCLES);
@@ -5354,10 +5357,20 @@ pub unsafe fn do_many_cycles_native() {
     while (*instruction_counter).wrapping_sub(initial_instruction_counter) < LOOP_COUNTER as u32
         && !*in_hlt
     {
+        // only set if compiled code is left for good: it may also stop chaining before the end of
+        // the slice, and then something else runs before the instruction pointer is looked at
+        jit_last_module_of_slice = 0;
         cycle_internal();
     }
     // not in tlb_set_has_code, which is called while the jit state is in use
     check_tlb_invariants();
+    if jit_last_module_of_slice != 0 && !*in_hlt && !irq_check_pending && !debug_mode_active() {
+        jit::jit_sample_module_change(
+            jit::WasmTableIndex::new(jit_last_module_of_slice as u16),
+            *instruction_pointer,
+            *state_flags,
+        );
+    }
     in_cpu_execution = false;
     if irq_check_pending {
         irq_check_pending = false;

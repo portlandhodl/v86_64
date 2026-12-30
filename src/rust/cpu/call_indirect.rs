@@ -25,16 +25,17 @@ pub unsafe fn call_indirect_jit64(
     x: u16,
 ) {
     use crate::cpu::cpu::read_reg64;
+    // the order of JIT64_PARAMETER_REGISTERS
     f(
         x,
         read_reg64(0),
-        read_reg64(1),
-        read_reg64(2),
-        read_reg64(3),
         read_reg64(4),
-        read_reg64(5),
-        read_reg64(6),
         read_reg64(7),
+        read_reg64(6),
+        read_reg64(2),
+        read_reg64(1),
+        read_reg64(3),
+        read_reg64(5),
         read_reg64(8),
         read_reg64(9),
         read_reg64(10),

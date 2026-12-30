@@ -5,6 +5,7 @@
 //
 // JIT_MAX_MODULES=<n>: delete all modules when there are n, so that their indices are reused
 // Other knobs as in run.js: DISABLE_JIT, JIT_THRESHOLD, JIT64_CHAINING=0, JIT64_MAX_PAGES,
+// JIT64_MERGE_SAMPLES, JIT64_MERGE_BYTES_PER_SAMPLE, JIT64_MAX_MERGED_PAGES, JIT64_GROUP_SPAN, JIT64_CARRY_FLAGS,
 // V86_WASM_PATH, TEST_RELEASE_BUILD.
 
 import url from "node:url";
@@ -60,6 +61,20 @@ function expected_chain()
     return hash;
 }
 
+function expected_alias()
+{
+    let hash = 0n;
+    for(let i = 0; i < 20 * 2; i++)
+    {
+        const constant = i % 2 ? 0x3333333n : 0x1111111n;
+        for(let ecx = 20000; ecx; ecx--)
+        {
+            hash = BigInt.asUintN(64, hash * 31n + (ecx & 1 ? 1n : 3n) + constant);
+        }
+    }
+    return hash;
+}
+
 function expected_split(runs)
 {
     const DATA = 0x0123456789ABCDEFn;
@@ -86,6 +101,9 @@ emulator.bus.register("emulator-started", () => {
     set_jit_config(12, 1);
     for(const [name, index] of [
         ["JIT_THRESHOLD", 5], ["JIT64_CHAINING", 7], ["JIT64_MAX_PAGES", 11], ["JIT_MAX_MODULES", 13],
+        ["JIT64_MERGE_SAMPLES", 16], ["JIT64_MERGE_BYTES_PER_SAMPLE", 19], ["JIT64_MAX_MERGED_PAGES", 17],
+        ["JIT64_GROUP_SPAN", 14],
+        ["JIT64_CARRY_FLAGS", 15],
     ])
     {
         if(process.env[name]) set_jit_config(index, +process.env[name]);
@@ -106,8 +124,8 @@ emulator.add_listener("serial0-output-byte", function(byte)
     }
     clearTimeout(timeout);
 
-    const data = emulator.read_memory(0x90000, 4 * 8);
-    const [chain, split, faults, length] = new BigUint64Array(data.buffer, data.byteOffset, 4);
+    const data = emulator.read_memory(0x90000, 5 * 8);
+    const [chain, split, faults, length, alias] = new BigUint64Array(data.buffer, data.byteOffset, 5);
     const split_length = Number(length);
     // every split position is tested at 3 addresses, 3 times each, with a page fault the first time
     const expected_faults = 3n * BigInt(split_length - 1);
@@ -117,6 +135,7 @@ emulator.add_listener("serial0-output-byte", function(byte)
         ["jumps between pages", chain, expected_chain()],
         ["instructions across pages", split, expected_split(9 * (split_length - 1))],
         ["page faults", faults, expected_faults],
+        ["page mapped twice", alias, expected_alias()],
     ])
     {
         if(actual !== expected)
@@ -124,6 +143,13 @@ emulator.add_listener("serial0-output-byte", function(byte)
             console.log(`[-] ${name}: expected 0x${expected.toString(16)}, got 0x${actual.toString(16)}`);
             failed = true;
         }
+    }
+    const merged_modules = emulator.v86.cpu.wm.exports["get_jit_config"](18);
+    console.log(`merged modules: ${merged_modules}`);
+    if(+process.env.JIT64_MERGE_SAMPLES && !merged_modules)
+    {
+        console.log("[-] no modules were merged");
+        failed = true;
     }
     emulator.destroy();
     if(failed)
