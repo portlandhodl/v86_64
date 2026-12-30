@@ -18,7 +18,8 @@ const bin_file = path.join(__dirname, "multiboot64.elf");
 try {
     execFileSync("nasm", ["-w+error", "-f", "bin", "-o", bin_file, asm_file]);
 } catch(e) {
-    console.log("nasm not available or failed, test skipped");
+    if(e.code !== "ENOENT") throw e;
+    console.log("nasm not available, test skipped");
     process.exit(0);
 }
 

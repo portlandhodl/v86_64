@@ -23,7 +23,8 @@ const bin_file = path.join(__dirname, "longmode.bin");
 try {
     execFileSync("nasm", ["-w+error", "-f", "bin", "-o", bin_file, asm_file]);
 } catch(e) {
-    console.log("nasm not available or failed, test skipped");
+    if(e.code !== "ENOENT") throw e;
+    console.log("nasm not available, test skipped");
     process.exit(0);
 }
 
@@ -201,6 +202,7 @@ const expected = [
     0x2E3C7C31F6n,       // 166: writing to code in a page that is also written as data
     0x180824n,           // 167: read-modify-write across pages
     0x602F2BB826CA32DCn, // 168: flags after a conditional jump to the next instruction
+    0x098EDAEFEE1C66D1n, // 169: conditions in later blocks than the instruction that sets the flags
 ];
 
 const emulator = new V86({
@@ -226,6 +228,14 @@ if(process.env.JIT32_CHAINING === "0")
 {
     emulator.bus.register("emulator-started", () => {
         emulator.v86.cpu.wm.exports["set_jit_config"](10, 0);
+    });
+}
+
+// JIT64_MAX_PAGES=<n>: compile up to n pages of 64-bit code into a module instead of one
+if(process.env.JIT64_MAX_PAGES)
+{
+    emulator.bus.register("emulator-started", () => {
+        emulator.v86.cpu.wm.exports["set_jit_config"](11, +process.env.JIT64_MAX_PAGES);
     });
 }
 

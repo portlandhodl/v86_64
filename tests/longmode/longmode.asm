@@ -1794,6 +1794,11 @@ t168_other:
     jmp t168_next
 t168_done:
 
+    ; ======== test 169 (out of line, there is no space left before the code at fixed addresses) ========
+    jmp t169
+t169_done:
+    mov [r15 + 169*8], rbx
+
     ; ======== test 151/152: compatibility-mode code entered from the jit cache after 64-bit
     ; code above 4 GiB (out of line: it needs pages of its own) ========
     jmp t151_far
@@ -2125,6 +2130,102 @@ t151_tramp:
     push 0x18                        ; cs: 32-bit code segment
     push t151_compat                 ; rip
     iretq                            ; to compatibility mode; previous_ip = 0x1000F5xxx
+
+    times 0x6000 - ($ - $$) db 0xCC
+t169:
+    ; ======== test 169: conditions in later blocks than the instruction that sets the flags ========
+%macro t169_case 1+
+    mov rax, r8
+    mov rdx, r9
+    %1
+    jz %%a
+    jc %%b
+    js %%c
+    jo %%d
+    jl %%d
+    lea rbx, [rbx + 1]
+    jmp %%join
+%%a:
+    jbe %%b
+    lea rbx, [rbx + 2]
+%%b:
+    ja %%d
+    lea rbx, [rbx + 4]
+    jns %%join
+    lea rbx, [rbx + 8]
+%%c:
+    lea rbx, [rbx + 16]
+    jle %%join
+%%d:
+    lea rbx, [rbx + 32]
+%%join:
+    setbe r10b                       ; all predecessors have the same flags
+    setl r11b
+    jo %%o
+    lea rbx, [rbx + 64]
+%%o:
+    setc cl
+    setp ch
+    movzx r10d, r10b
+    movzx r11d, r11b
+    movzx ecx, cx
+    lea r10, [r10 + r11*2]
+    lea r10, [r10 + rcx*4]
+    imul rbx, rbx, 31
+    add rbx, r10
+    imul rbx, rbx, 31
+    add rbx, rax
+%endmacro
+%macro t169_sizes 1
+    t169_case %1 al, dl
+    t169_case %1 ax, dx
+    t169_case %1 eax, edx
+    t169_case %1 rax, rdx
+%endmacro
+%macro t169_sizes1 1
+    t169_case %1 al
+    t169_case %1 ax
+    t169_case %1 eax
+    t169_case %1 rax
+%endmacro
+    xor ebx, ebx
+    mov edi, 3000
+    mov rsi, 0x9E3779B97F4A7C15
+    mov r8, rsi
+t169_loop:
+    imul r8, r8, 0x5851F42D
+    add r8, rsi
+    mov r9, r8
+    ror r9, 29
+    test edi, 3
+    jnz t169_run
+    mov r9, r8                       ; equal operands
+    test edi, 4
+    jnz t169_run
+    mov r8, 1                        ; operands around the overflow
+    mov r9, 0x7FFFFFFF7FFF7F7F
+    test edi, 8
+    jnz t169_run
+    xchg r8, r9
+t169_run:
+    t169_sizes add
+    t169_sizes sub
+    t169_sizes cmp
+    t169_sizes and
+    t169_sizes or
+    t169_sizes xor
+    t169_sizes test
+    t169_sizes adc
+    t169_sizes sbb
+    t169_sizes1 neg
+    stc
+    t169_sizes1 inc
+    t169_sizes1 dec
+    t169_case shl eax, 1
+    t169_case shr rax, 1
+    dec edi
+    jnz t169_loop
+    jmp t169_done
 
 [bits 16]
     ; reset vector at file offset 0xFFF0
